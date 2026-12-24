@@ -20,7 +20,9 @@ This file is the same in every repo. Anything that differs per repo is in `AGENT
 
 **Models:** this thread plans and checks, so it belongs on Opus. The builder does the typing. Read this thread's model with `t3_thread_configure`; if it isn't Opus, say so in your first line and go on. `opusplan` doesn't fit here: it uses Opus only in plan mode, which this workflow never enters, so Sonnet would do the planning and the checking.
 
-**Session size:** when this thread gets past a set number of tokens, the work moves to a new thread, as **Hand off to a new session** says. A small check, `context-check.sh` next to this file, holds the number and reads the size. Every message you get in this thread should come with a line that starts "Context check". If yours didn't once you're in the worktree, the check isn't running: tell the owner in one line, and hand off after step 4 if the step isn't finished by then.
+**One step, one session.** If this thread has already finished a step and gets asked for another, don't build it here. Start a new thread with `t3_thread_launch`: `workspaceStrategy` `worktree` from `origin/main` with `startFromOrigin` true, the model and permission mode left out so it takes this thread's, and the message `$build-step` plus the new step. Give the owner its link and stop. Fixes to this step's own pull request stay here.
+
+**Session size:** that's the backup, for a step that runs long. When this thread gets past a set number of tokens, the work moves to a new thread, as **Hand off to a new session** says. A small check, `context-check.sh` next to this file, holds the number and reads the size. Every message you get in this thread should come with a line that starts "Context check". If yours didn't once you're in the worktree, the check isn't running: tell the owner in one line, and hand off after step 4 if the step isn't finished by then.
 
 ## 1. Get ready
 

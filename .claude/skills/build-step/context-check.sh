@@ -6,7 +6,7 @@
 # The one number to change. BUILD_STEP_HANDOFF_TOKENS, set in T3 Code's Claude settings, wins over it.
 # Keep it at least 50000 under the size where Claude Code compacts by itself (about 367000 unless
 # "Auto-compact after" is set), or the session gets summarized before it can hand off.
-limit=${BUILD_STEP_HANDOFF_TOKENS:-300000}
+limit=${BUILD_STEP_HANDOFF_TOKENS:-200000}
 
 input=$(cat)
 field() { printf '%s' "$input" | tr -d '\n' | sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p"; }
