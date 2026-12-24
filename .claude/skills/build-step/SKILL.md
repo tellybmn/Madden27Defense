@@ -64,7 +64,8 @@ Antigravity has reported success on a run where its commands had been refused. S
 2. Compare it with the plan: every item done, nothing extra, tests that would fail without the change, no old test weakened, no keys or private data.
 3. Run every check in the facts yourself, and compare with what already failed in step 1.
 4. If something's wrong, start a new builder with `delegate_task`: the same rules, the plan, what's already in place, and the exact error or line to fix. A new one each round keeps its session small. Then check again from the top. Fix small things yourself. After two rounds, stop sending it back: finish it yourself if it's close, or report what's wrong.
-5. **Get a second reader.** Once the checks pass, start a reviewer with `delegate_task`: the `claudeAgent` provider on Opus, `role` `review`, `isolation` `shared`, `mode` `async`. Give it the step, the plan, the worktree and how to see the change, plus any review `AGENTS.md` asks for. Don't tell it what you think or what you already found. Tell it to change nothing, to look for cases the plan itself missed, and to give the exact input or line for each finding. Change nothing while it reads.
+5. **Get a second reader.** Once the checks pass, start a reviewer with `delegate_task`: the `claudeAgent` provider on Opus, `role` `review`, `isolation` `shared`, `mode` `async`. Give it the step, the plan, the worktree and how to see the change, plus any review `AGENTS.md` asks for. Don't tell it what you think or what you already found. Stage the step's files by name first and note `git rev-parse HEAD` and `git write-tree`. Tell the reviewer to change nothing, to look for cases the plan itself missed, and to give the exact input or line for each finding. Change nothing while it reads.
+   - When it's done, check that it kept to that: both values are the same, and `git status --short` shows no change that isn't staged. If anything moved, look at what, put it back, and say so in the pull request.
    - Its findings are claims too: reproduce each one, then fix it or say in the pull request why not. After a fix, run the checks again.
    - If it can't be started, do the review yourself and say in the pull request that nobody separate read it.
 
@@ -72,7 +73,7 @@ Antigravity has reported success on a run where its commands had been refused. S
 
 **Commit with the repo's hooks on, always.** Never use `--no-verify`, and never switch a hook off.
 
-- T3 worktrees share the main checkout's hooks, and a `pre-commit` hook runs the Python it was installed with, from that other folder. That can hang. Look first: `grep INSTALL_PYTHON= "$(git rev-parse --git-path hooks/pre-commit)"`. If the path it shows isn't inside this worktree, and `pre-commit` is the only hook there (`.sample` files don't count), give this worktree its own copy of the same hook:
+- If the repo has a `.pre-commit-config.yaml`, its checks have to run on every commit. Look at the hook first: `grep INSTALL_PYTHON= "$(git rev-parse --git-path hooks/pre-commit)"`. T3 worktrees share the main checkout's hook, which runs the Python from that other folder, and that can hang. So give this worktree its own hook when there is none, or when the path it shows isn't inside this worktree:
 
   ```bash
   own="$(git rev-parse --git-dir)/build-step"
@@ -80,7 +81,8 @@ Antigravity has reported success on a run where its commands had been refused. S
   git -c core.hooksPath="$own/hooks" commit -m "..."
   ```
 
-  If the repo has no `pre-commit` of its own, use `uvx pre-commit` in the second line. Don't run `pre-commit install` in a worktree: it changes the main checkout's hook. If there are other hooks too, commit the normal way.
+  If `pre-commit` isn't one of the repo's own packages, use `uvx pre-commit` in the second line. The commit has to print the checks it ran; if it prints none, they didn't run, so undo it with `git reset --soft HEAD~1` and find out why before you push. Don't run `pre-commit install` in a worktree: it changes the main checkout's hook. If the main checkout has other hooks besides `pre-commit` (`.sample` files don't count), run those too, or stop and tell the owner.
+- If there's no `.pre-commit-config.yaml`, commit the normal way.
 - Give any commit or check a time limit of 10 minutes. If it runs out, stop that command and look at what it was waiting for. If you can't get the hooks to finish, don't commit around them: leave the changes in the worktree and tell the owner.
 - "Access is denied" from a program that sits in one folder and writes to another can be a Windows safety setting on the folder. Don't change folder permissions, labels or security settings to get past it. Say what was blocked; that's the owner's to change.
 
