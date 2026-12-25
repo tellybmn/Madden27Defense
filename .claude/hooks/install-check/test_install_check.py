@@ -109,12 +109,12 @@ class Reading(unittest.TestCase):
             "grep -rn 'pip install' docs",
             "echo 'run pip install flask'",
             "pip list; pip show flask; pip --version",
-            "uv --version && uv lock && uv python list",
+            "uv --version && uv python list",
             "npm run build && npm test && npm --version && npm ls",
             "curl -fsS https://example.org/data.json | python3 -m json.tool > out.json",
             "ls ~/.npm; cat package.json",
             "python -c 'print(1)'",
-            "brew --version; go build ./...; cargo test; go test ./...",
+            "brew --version; cargo fmt; cargo build --offline; go env",
             "git commit -m \"$(cat <<'EOF'\nDon't let it go stale (yet\nEOF\n)\"",
             "gh pr create --body \"$(cat <<'EOF'\nit's npm install)\nEOF\n)\"",
             'case "$1" in start) npm run dev;; stop) echo x;; esac',
@@ -128,12 +128,72 @@ class Reading(unittest.TestCase):
             "cat <<\\EOF\nyarn\nEOF",
             "python3 - <<'EOF'\ntext = 'pip install x'\nimport subprocess\nEOF",
             "uv run --no-project --offline pytest",
+            "echo ui | xargs -I{} npm run {}",
+            "ls | xargs uv run --no-project ruff check",
+            "uv version; uv lock --help",
+            "curl -o data.json https://example.org/x; python3 load.py data.json",
         ):
             with self.subTest(command):
                 self.assertEqual(found(command), [])
 
+    def test_changes_earlier_in_the_line(self) -> None:
+        for command in (
+            "echo x > notes.txt; pip install -r requirements.txt",
+            "git checkout -b fix; uv sync",
+            "git switch -c fix && npm ci",
+            "git checkout -- src/app.py; npm install",
+            "nvm use 22 && npm ci",
+            "chmod +x run.sh; unset A; uv sync",
+            '$env:CI = "1"; npm ci',
+        ):
+            with self.subTest(command):
+                self.assertEqual(len(found(command)), 1)
+        for command in (
+            "echo x > list.txt; pip install -r list.txt",
+            "git checkout other; uv sync",
+            "git checkout -- pyproject.toml; uv sync",
+            "git restore .; npm install",
+            "uv run --no-project gen.py; npm ci",
+            "npx some-tool; npm ci",
+            "echo '# /// script' > a.py; uv run a.py",
+            "cat > a.py <<'E'\n# /// script\n# ///\nE\nuv run a.py",
+        ):
+            with self.subTest(command), self.assertRaises(ic.Blocked):
+                found(command)
+
+    def test_project_commands_that_install(self) -> None:
+        for command in (
+            "uv remove x",
+            "uv lock",
+            "uv tree",
+            "uv export",
+            "uv version --bump minor",
+        ):
+            with self.subTest(command):
+                self.assertEqual([i.kind for i in found(command)], ["uv-project"])
+        upgrade = found("uv run -P idna pytest")[0]
+        self.assertEqual((upgrade.quick, upgrade.options), (False, ["-P", "idna"]))
+
+    def test_options_that_change_the_pick(self) -> None:
+        for command, options in {
+            "uv add x --resolution lowest": ["--resolution", "lowest"],
+            "uv sync --exclude-newer 2020-01-01": ["--exclude-newer", "2020-01-01"],
+            "pip install x -c limits.txt": ["--constraint", str(Path("/work/limits.txt"))],
+            "npm install x --tag beta": ["--tag", "beta"],
+        }.items():
+            with self.subTest(command):
+                self.assertEqual(found(command)[0].options, options)
+
     def test_stops_what_it_cannot_look_up(self) -> None:
         for command in (
+            "pip install x --no-binary :all:",
+            "PIP_CONSTRAINT=c.txt pip install x",
+            "UV_RESOLUTION=lowest uv sync",
+            "go run example.org/x@latest",
+            "deno run npm:x",
+            "wsl -d Ubuntu -- yarn add x",
+            "echo x | xargs npm install",
+            "echo x | xargs npx",
             "pip install $PACKAGE",
             'pip install "$(cat names.txt)"',
             "$PIP install flask",
@@ -260,12 +320,34 @@ class Reading(unittest.TestCase):
             "npm install": ("npm-project", "install"),
             "npm update": ("npm-project", "update"),
             "npm audit fix": ("npm-project", "audit"),
+            "npm it": ("npm-project", "install"),
+            "npm install-test": ("npm-project", "install"),
+            "npm cit": ("npm-project", "ci"),
+            "npm upd": ("npm-project", "update"),
+            "npm ddp": ("npm-project", "dedupe"),
+            "npm uninstall left-pad": ("npm-project", "install"),
+            "uv build": ("python", "build"),
+            "python -m build": ("python", "build"),
+            "pip-sync": ("python", "install"),
+            "cargo build": ("cargo", "install"),
+            "cargo +nightly test": ("cargo", "install"),
+            "go test ./...": ("go", "install"),
         }
         for command, expected in kinds.items():
             with self.subTest(command):
                 [install] = found(command)
                 self.assertEqual((install.kind, install.action), expected)
         self.assertTrue(found("uv run pytest")[0].quick)
+        for command in ("uv sync --frozen", "uv run --frozen pytest"):
+            self.assertIn("--frozen", found(command)[0].options)
+        self.assertEqual(found("cargo build --manifest-path rs/Cargo.toml")[0].folder.name, "rs")
+
+    def test_npm_names(self) -> None:
+        for word, meaning in {
+            "i": "install", "it": "install", "installTest": "install", "clean-inst": "ci",
+            "t": "", "test": "", "run": "", "remov": "uninstall", "x": "exec", "nope": "",
+        }.items():  # fmt: skip
+            self.assertEqual(ic.npm_action(word), meaning, word)
 
 
 class Files(unittest.TestCase):
@@ -276,7 +358,7 @@ class Files(unittest.TestCase):
     def test_requirements(self) -> None:
         (self.folder / "base.txt").write_text("a==1  # why\n")
         path = self.folder / "requirements.txt"
-        path.write_text("-r base.txt\nb>=2 \\\n  --hash=sha256:00\n--no-binary x\n")
+        path.write_text("-r base.txt\nb>=2 \\\n  --hash=sha256:00\n--only-binary x\n")
         self.assertEqual(ic.read_requirements(path), ["a==1", "b>=2"])
         for line in (
             "-e git+https://x/y",
@@ -355,12 +437,95 @@ class Files(unittest.TestCase):
         self.assertEqual({p.name for p in packages}, {"a", "@s/b"})
         self.assertEqual(elsewhere, ["swapped", "c"])
 
+    def test_frozen_lock_is_read_as_it_stands(self) -> None:
+        (self.folder / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0"\n')
+        (self.folder / "uv.lock").write_text("whatever is in the lock")
+        install = ic.Install("uv-project", self.folder, options=["--frozen"])
+        self.assertEqual(ic.resolve_uv_project(install, self.folder), "whatever is in the lock")
+
+    def test_what_a_lock_asks_for_and_builds(self) -> None:
+        text = (
+            '[[package]]\nname = "me"\nversion = "0"\nsource = { virtual = "." }\n'
+            'dependencies = [\n    { name = "Asked_For" },\n]\n'
+            '[[package]]\nname = "ready"\nversion = "1"\nsdist = { url = "x" }\nwheels = [\n]\n'
+            '[[package]]\nname = "raw"\nversion = "1"\nsdist = { url = "x" }\n'
+        )
+        self.assertEqual(ic.locked_direct(text), {"asked-for"})
+        self.assertEqual(ic.locked_builds(text), {"raw"})
+
+    def test_build_tools(self) -> None:
+        text = "[build-system]\nrequires = [\n  \"hatchling[x]>=1\", # why\n  'b',\n]\n[project]\n"
+        self.assertEqual(ic.build_tools(text), ["hatchling[x]>=1", "b"])
+        self.assertEqual(ic.build_tools('[project]\nrequires = ["no"]\n'), [])
+        with self.assertRaises(ic.Blocked):
+            ic.build_tools('[build-system]\nrequires = ["b @ https://example.org/b.whl"]\n')
+
+    def test_rust_and_go(self) -> None:
+        def ask(kind: str) -> str:
+            return ic.check(ic.Install(kind, self.folder))
+
+        self.assertEqual(ask("cargo"), "")  # no project here
+        manifest = self.folder / "Cargo.toml"
+        manifest.write_text('[package]\nname = "x"\n')
+        self.assertEqual(ask("cargo"), "")  # nothing to fetch
+        manifest.write_text('[package]\nname = "x"\n[dependencies]\nserde = "1"\n')
+        with self.assertRaises(ic.Blocked):
+            ask("cargo")
+        (self.folder / "Cargo.lock").write_text('[[package]]\nname = "x"\n')
+        self.assertEqual(ask("cargo"), "")  # only its own packages
+        (self.folder / "Cargo.lock").write_text('[[package]]\nname = "s"\nsource = "registry+x"\n')
+        with self.assertRaises(ic.Blocked):
+            ask("cargo")
+        with mock.patch.object(
+            ic, "approved", side_effect=lambda at, name, merged=False: (at / name).read_text()
+        ):
+            self.assertEqual(ask("cargo"), "")  # the owner merged this list
+        (self.folder / "go.mod").write_text("module x\n\nrequire example.org/y v1.0.0\n")
+        with self.assertRaises(ic.Blocked):
+            ask("go")
+
     def test_npx_uses_what_the_project_has(self) -> None:
         tool = self.folder / "node_modules" / ".bin" / "tsc"
         tool.parent.mkdir(parents=True)
         tool.write_text("")
         self.assertEqual(found("npx tsc", str(self.folder / "src")), [])
         self.assertEqual(len(found("npx tsc@5", str(self.folder))), 1)
+
+    def test_old_npm_lock(self) -> None:
+        lock = {
+            "lockfileVersion": 1,
+            "dependencies": {
+                "a": {"version": "1.0.0", "dependencies": {"b": {"version": "2.0.0"}}},
+                "c": {"version": "git+ssh://git@example.org/c.git#1"},
+            },
+        }
+        packages, elsewhere = ic.locked_npm(json.dumps(lock))
+        self.assertEqual({p.name for p in packages}, {"a", "b"})
+        self.assertEqual(elsewhere, ["c"])
+
+    def test_uv_places(self) -> None:
+        other = "https://example.org/simple"
+        for text in (
+            f'[tool.uv]\nindex-url = "{other}"',
+            f'[tool.uv]\nextra-index-url = ["{other}"]',
+            f'[[tool.uv.index]]\nname = "x"\nurl = "{other}"',
+            f'[tool.uv.pip]\nfind-links = ["{other}"]',
+        ):
+            with self.subTest(text):
+                self.assertEqual(ic.uv_places('[project]\nname = "x"\n' + text), [other])
+        self.assertEqual(ic.uv_places(f'[project]\nname = "x"\n[tool.x]\nurl = "{other}"'), [])
+
+    def test_workspace_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            member = root / "packages" / "a"
+            member.mkdir(parents=True)
+            (root / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["packages/*"]\n')
+            (member / "pyproject.toml").write_text('[project]\nname = "a"\n')
+            (root / "package.json").write_text('{"workspaces": ["packages/*"]}')
+            (member / "package.json").write_text("{}")
+            self.assertEqual(ic.uv_root(member), root)
+            self.assertEqual(ic.npm_root(member), root)
 
 
 class Deciding(unittest.TestCase):

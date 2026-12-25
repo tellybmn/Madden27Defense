@@ -22,12 +22,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1"
+try:
+    import tomllib
+except ImportError:  # Python 3.10 and older
+    tomllib = None
+
+VERSION = "3"
 PYPI = "https://pypi.org"
 NPM = "https://registry.npmjs.org"
 NEW_PACKAGE_DAYS = 30  # for a package someone adds by name
@@ -304,6 +310,13 @@ OTHER_INSTALLERS = {
     "apt": {"install", "upgrade", "full-upgrade"},
     "apt-get": {"install", "upgrade", "dist-upgrade"},
 }
+# Build commands that fetch whatever the project lists: where the list is, and the lock.
+DOWNLOADERS = {
+    "cargo": ("Cargo.toml", "Cargo.lock", set(
+        "build b check c test t run r bench doc d clippy fix fetch rustc rustdoc publish package"
+        " tree metadata vendor generate-lockfile nextest watch".split())),
+    "go": ("go.mod", "go.sum", set("build test run mod generate vet list work tool".split())),
+}  # fmt: skip
 RUNNERS = {"poetry", "pdm", "pipenv", "conda", "mamba", "micromamba", "rye", "hatch", "pixi"}
 MANAGERS = set(OTHER_INSTALLERS) | {"pip", "pip3", "uv", "uvx", "npm", "npx"}
 # Commands that can stand before an install without changing what it installs.
@@ -311,7 +324,8 @@ HARMLESS = set(
     "cd pushd popd set-location push-location sl chdir ls dir cat head tail echo printf pwd"
     " source . activate activate.ps1 export set true test [ [[ mkdir which where command type"
     " grep rg sleep date find wc sort whoami uname clear write-host write-output get-content"
-    " get-childitem test-path ruff pytest tsc eslint vite docker df du ps kill jq diff".split()
+    " get-childitem test-path ruff pytest tsc eslint vite docker df du ps kill pkill killall jq"
+    " diff chmod unset nvm fnm fly az gh git".split()
 )
 # Options that take the next word as their value.
 UV_VALUES = set(
@@ -323,6 +337,7 @@ UV_VALUES = set(
     " --requirement --requirements -c --constraint --constraints --override"
     " --overrides --optional --script --tag --branch --rev --bounds -b"
     " --build-constraint --build-constraints --index-strategy --keyring-provider"
+    " --fork-strategy --exclude-newer-package --upgrade-group --bump --format"
     " --torch-backend --python-platform --python-version --no-binary"
     " --only-binary --refresh-package --reinstall-package --upgrade-package -P"
     " --no-build-package --no-binary-package --no-install-package --color"
@@ -342,7 +357,15 @@ NPM_VALUES = set(
     "--prefix -C --registry --tag --workspace -w --package -p --call -c"
     " --omit --include --loglevel --cache --userconfig --globalconfig --before"
     " --install-strategy --os --cpu --libc --script-shell --access --otp"
-    " --min-release-age --depth --fetch-timeout --fetch-retries".split()
+    " --min-release-age --tag --depth --fetch-timeout --fetch-retries".split()
+)
+# Options that change which versions get picked, so the lookup has to use them too.
+NPM_PICKS = set(
+    "--legacy-peer-deps --force -f --tag --before --no-package-lock --package-lock".split()
+)
+PICKS = set(
+    "--resolution --prerelease --fork-strategy --exclude-newer --exclude-newer-package"
+    " --upgrade --upgrade-package --upgrade-group -U -P".split()
 )
 OTHER_SOURCE = set(
     "--index --index-url -i --pypi-url --extra-index-url --default-index --find-links -f"
@@ -351,8 +374,8 @@ OTHER_SOURCE = set(
 GROUPS = ("dependencies", "devDependencies", "optionalDependencies")
 OFFICIAL = {PYPI, PYPI + "/simple", NPM}
 MANIFESTS = re.compile(
-    r"pyproject\.toml|uv\.lock|uv\.toml|package(-lock)?\.json|shrinkwrap|\.npmrc|\.python-version"
-    r"|requirements|constraints|\.in$|\.txt$",
+    r"pyproject\.toml|uv\.lock|uv\.toml|cargo\.(toml|lock)|go\.(mod|sum)|package(-lock)?\.json|shrinkwrap|\.npmrc|\.python-version"
+    r"|requirements|constraints",
     re.I,
 )
 PY_NAME = re.compile(r"^[A-Za-z0-9][\w.-]*\s*(\[[\w.,\s-]*\])?")
@@ -408,8 +431,8 @@ def options_and_rest(
                 i += 1
             else:
                 options.append((text, ""))
-        elif re.match(r"^(\d*|&)[<>]", text):
-            if re.fullmatch(r"(\d*|&)(>>?|<|>\|)", text):
+        elif re.match(r"^(\d*|&|\*)[<>]", text):
+            if re.fullmatch(r"(\d*|&|\*)(>>?|<|>\|)", text):
                 i += 1
         else:
             rest.append(words[i])
@@ -441,6 +464,11 @@ def readable(text: str) -> str:
     return text
 
 
+def picked(options: list[tuple[str, str]], names: set[str]) -> list[str]:
+    """The options in `names`, as they stood on the command line."""
+    return [x for n, v in options if n in names for x in ([n, v] if v else [n])]
+
+
 def check_sources(options: list[tuple[str, str]]) -> None:
     for name, value in options:
         if name in OTHER_SOURCE and value.rstrip("/") not in OFFICIAL:
@@ -448,6 +476,19 @@ def check_sources(options: list[tuple[str, str]]) -> None:
                 f"`{name}` takes packages from somewhere other than PyPI or npm,"
                 f" which this check can't look up. {OWNER}"
             )
+
+
+def moves_files(texts: list[str]) -> bool:
+    """Whether a git command may change the package lists on disk."""
+    plain = [t for t in texts if not t.startswith("-")]
+    action = plain[0] if plain else ""
+    if action in {"checkout", "switch"} and {"-b", "-B", "-c", "-C"} & set(texts):
+        return len(plain) > 2  # a new branch from here changes nothing
+    if (action == "checkout" and "--" in texts) or action == "restore":
+        paths = texts[texts.index("--") + 1 :] if "--" in texts else plain[1:]
+        return any(MANIFESTS.search(p) or p.endswith((".", "/", "*")) for p in paths)
+    return action in {"pull", "checkout", "switch", "merge", "reset", "rebase", "stash", "clone",
+                      "apply", "cherry-pick", "am", "revert"}  # fmt: skip
 
 
 class Finder:
@@ -463,10 +504,13 @@ class Finder:
         self.changed = ""  # an earlier command that may change what's installed
         self.changed_manifest = ""  # one that surely does
         self.downloaded: set[str] = set()
+        self.written: set[str] = set()  # files that earlier commands write
+        self.frozen = False  # UV_FROZEN is set
 
     def read(self, text: str, depth: int = 0) -> None:
         if depth > 6:
             raise Blocked("it has commands inside commands too deep to read.")
+        self.whole = self.whole or text
         folders = {0: self.folder}
         level = 0
         for command in split_shell(text, self.powershell):
@@ -521,7 +565,9 @@ class Finder:
                     self.nested(" ".join(w.text for w in source[1:]), depth)
                 elif first == "cat" and command.piped_from.stdin:
                     self.nested(command.piped_from.stdin, depth)
-        elif self.fed and name in MANAGERS:
+        elif self.fed and (
+            {"install", "add", "i"} & set(texts[:3]) or (name in {"npx", "uvx"} and not texts)
+        ):
             raise Blocked("another command feeds it the package names.")
         elif name in POWERSHELLS | {"cmd"}:
             for i, text in enumerate(texts):
@@ -548,6 +594,24 @@ class Finder:
             self.python(command, rest, depth)
         elif re.fullmatch(r"pip[\d.]*", name):
             self.pip(rest)
+        elif name == "pip-sync":
+            _, files = options_and_rest(rest, PIP_VALUES)
+            files = files or [Word("requirements.txt")]
+            self.python_packages([("-r", word.text) for word in files], [])
+        elif (
+            name == "go"
+            and texts[:1] == ["run"]
+            and any("@" in text for text in [t for t in texts[1:] if not t.startswith("-")][:1])
+        ):
+            raise Blocked(f"this check can't look up what `go run` fetches. {OWNER}")
+        elif name in DOWNLOADERS and self.downloads(name, texts):
+            self.settled(quick=True)
+            options, _ = options_and_rest(rest, {"--manifest-path", "-C"})
+            place = {name: value for name, value in options}
+            folder = self.path(place.get("-C", "."))
+            if "--manifest-path" in place:
+                folder = Path(folder, place["--manifest-path"]).parent
+            self.installs.append(Install(name, folder))
         elif name == "uv":
             self.uv(command, rest, depth)
         elif name == "uvx":
@@ -563,6 +627,15 @@ class Finder:
         ):
             raise Blocked(unreadable(words[0].text))
 
+    @staticmethod
+    def downloads(name: str, texts: list[str]) -> bool:
+        """Whether a build command may fetch the packages a project lists."""
+        plain = [t for t in texts if not t.startswith(("-", "+"))]
+        ready = {"--offline", "--frozen", "--version", "--help", "-h", "-V", "-mod=vendor"}
+        if not plain or ready & set(texts):
+            return False
+        return plain[0] in DOWNLOADERS[name][2]
+
     def other(self, name: str, rest: list[Word], depth: int) -> None:
         """An installer this check can't look anything up for."""
         texts = [word.text for word in rest]
@@ -575,6 +648,8 @@ class Finder:
         if texts and texts[-1] in {"--version", "--help", "-h", "-v", "-V"}:
             return
         actions = OTHER_INSTALLERS[name]
+        if name == "deno" and any(re.match(r"(npm|jsr|https?):", text) for text in texts):
+            actions = {texts[plain[0]]}
         if name == "go" and plain and all(texts[i].startswith((".", "/")) for i in plain[1:]):
             return
         if name in {"conda", "mamba", "micromamba"} and [texts[i] for i in plain[:2]] in (
@@ -606,10 +681,10 @@ class Finder:
             raise Blocked(message)
         texts = [word.text for word in rest]
         if re.fullmatch(r"python[\d.]*|node|perl|ruby", name) or runs:
-            if self.downloaded & {re.split(r"[\\/]", text)[-1] for text in texts}:
-                raise Blocked(message)
             own_code = {"-m", "-c", "-e", "-p"} & set(texts)
             plain = [t for t in texts if t != "-" and not re.match(r"^(-|\d*[<>])", t)]
+            if plain and not own_code and re.split(r"[\\/]", plain[0])[-1] in self.downloaded:
+                raise Blocked(message)
             if command.piped_from and not own_code and ("-s" in texts or not plain):
                 source = self.unwrap(list(command.piped_from.words))
                 if source and program(source[0].text) in FETCHERS:
@@ -624,7 +699,7 @@ class Finder:
         writes = [
             match[2] or (texts[i + 1] if i + 1 < len(texts) else "")
             for i, text in enumerate(texts)
-            for match in [re.match(r"^(\d*|&)>>?\|?(.*)$", text)]
+            for match in [re.match(r"^(\d*|&|\*)>>?\|?(.*)$", text)]
             if match
         ]
         writes = [w for w in writes if w and not re.match(r"^(&\d|/dev/null|nul$|\$null)", w, re.I)]
@@ -638,27 +713,31 @@ class Finder:
             self.downloaded |= {re.split(r"[\\/]", place)[-1].lower() for place in writes}
             self.downloaded |= {re.split(r"[\\/]", place)[-1] for place in writes}
         action = next((t for t in texts if not t.startswith("-")), "")
-        movers = {"pull", "checkout", "switch", "merge", "reset", "rebase", "stash", "clone",
-                  "apply", "restore", "cherry-pick", "am", "revert"}  # fmt: skip
         editors = {"tee", "cp", "mv", "rm", "del", "touch", "copy", "move", "set-content", "ln",
                    "add-content", "out-file", "copy-item", "move-item", "remove-item", "new-item",
                    "clear-content", "perl", "sed", "truncate"}  # fmt: skip
         if name in editors:
             writes += [t for t in texts if name != "sed" or any(x.startswith("-i") for x in texts)]
+        self.written |= {re.split(r"[\\/]", place.strip("'\""))[-1] for place in writes}
+        changing = texts[1:] and not {"--help", "-h"} & set(texts)
+        uv_changes = {"lock", "export", "remove", "version", "init"}
+        npm_changes = {"pkg", "uninstall", "remove", "rm", "version", "set", "shrinkwrap"}
         if (
             any(MANIFESTS.search(place.strip("'\"")) for place in writes)
-            or (name == "git" and any(t in movers for t in texts[:3]))
+            or (name == "git" and moves_files(texts))
             or (name == "gh" and texts[1:2] in (["checkout"], ["clone"]))
-            or (name == "uv" and action in {"lock", "export", "remove", "version", "init"})
-            or (name == "uv" and "compile" in texts[:3])
-            or (name == "npm" and action in {"pkg", "uninstall", "remove", "rm", "version", "set"})
+            or (name == "uv" and changing and (action in uv_changes or "compile" in texts[:3]))
+            or (name == "npm" and action in npm_changes)
         ):
             self.changed_manifest = self.changed_manifest or line[:60]
-        elif not (
-            name in HARMLESS | editors | POWERSHELLS | FETCHERS
-            or name in MANAGERS | {"git", "gh", "cmd"}
-            or texts[:2] == ["-m", "venv"]
-            or texts[:1] in (["--version"], ["-V"])
+        elif (
+            name in {"npx", "uvx"}
+            or (name == "npm" and npm_action(action) in {"exec", "init"})
+            or not (
+                name in HARMLESS | editors | POWERSHELLS | FETCHERS | MANAGERS | {"cmd"}
+                or texts[:2] == ["-m", "venv"]
+                or texts[:1] in (["--version"], ["-V"])
+            )
         ):
             self.changed = self.changed or line[:60]
 
@@ -681,6 +760,9 @@ class Finder:
                 words = words[1:]
             elif text in {"!", "then", "do", "else", "elif", "if", "while", "until", "&"}:
                 words = words[1:]
+            elif text.startswith("$") and len(words) > 2 and words[1].text == "=":
+                self.setting(text.rpartition(":")[2], words[2].text)
+                words = words[2:] if len(words) > 3 else []
             elif name == "command" and len(words) > 1 and words[1].text in {"-v", "-V"}:
                 return []
             elif name == "start-process":
@@ -699,23 +781,12 @@ class Finder:
             elif name in {
                 "sudo", "doas", "env", "time", "nohup", "exec", "command", "nice",
                 "timeout", "gtimeout", "xargs", "stdbuf", "start",
-                "builtin", "caffeinate", "winpty", "ionice", "setsid",
+                "builtin", "caffeinate", "winpty", "ionice", "setsid", "wsl",
             }:  # fmt: skip
                 self.fed = self.fed or name == "xargs"
                 words = words[1:]
                 while words and re.match(r"^(-|\d+(\.\d+)?[smhd]?$)", words[0].text):
-                    lone = words[0].text in {
-                        "-u",
-                        "-g",
-                        "-n",
-                        "-I",
-                        "-P",
-                        "-L",
-                        "-k",
-                        "-s",
-                        "-a",
-                        "-d",
-                    }
+                    lone = words[0].text in set("-u -g -n -I -P -L -k -s -a -d --cd".split())
                     words = words[2 if lone and name != "command" else 1 :]
             else:
                 break
@@ -723,6 +794,11 @@ class Finder:
 
     def setting(self, name: str, value: str) -> None:
         wanted = r"(PIP|UV|npm_config)_(\w*INDEX(_URL)?|\w*REGISTRY|FIND_LINKS)"
+        if name == "UV_FROZEN" and value.lower() in {"1", "true", "yes"}:
+            self.frozen = True
+        picks = r"(PIP|UV)_(RESOLUTION|PRE(RELEASE)?|(CONSTRAINT|OVERRIDE|REQUIREMENT)S?|UPGRADE)"
+        if re.fullmatch(picks, name, re.I) and value not in {"", "0", "false"}:
+            raise Blocked(f"`{name}` changes which versions get picked. Use the option instead.")
         if re.fullmatch(wanted, name, re.I) and value and value.rstrip("/") not in OFFICIAL:
             raise Blocked(
                 f"`{name}` points at somewhere other than PyPI or npm, which this"
@@ -739,7 +815,9 @@ class Finder:
             if module:
                 after = [Word(module[1])] if module[1] else []
                 after += rest[i + 1 :]
-                if after and after[0].text in {"pip", "uv", *RUNNERS, "pipx"}:
+                if after and after[0].text == "build":
+                    self.builds(after[1:])
+                elif after and after[0].text in {"pip", "uv", *RUNNERS, "pipx"}:
                     self.command(Command(after), depth)
                 return
             if re.fullmatch(r"-[A-Za-z]*c", text) and i + 1 < len(rest):
@@ -793,10 +871,16 @@ class Finder:
         check_sources(options)
         install = Install("python", self.folder, quick=quick)
         if "--pre" in names:
-            install.options.append("--pre")
+            install.options += ["--prerelease", "allow"]
+        install.options += picked(options, PICKS)
         for name, value in options:
-            if name in {"-r", "--requirement", "--requirements", "--with-requirements",
-                        "-c", "--constraint", "--constraints"}:  # fmt: skip
+            if name.startswith("--no-binary") and value != ":none:":
+                raise Blocked(f"it builds packages on this machine, unchecked. {OWNER}")
+            if re.fullmatch(r"-c|--(build-)?(constraint|override)s?", name):
+                self.settled(quick)
+                kind = "--override" if "override" in name else "--constraint"
+                install.options += [kind, str(self.path(value))]
+            elif name in {"-r", "--requirement", "--requirements", "--with-requirements"}:
                 self.settled(quick)
                 self.add_file(install, value)
             elif name == "--group" and not quick:
@@ -815,6 +899,8 @@ class Finder:
 
     def add_file(self, install: Install, value: str) -> None:
         path = self.path(value)
+        if path.name in self.written:
+            raise Blocked(f"the same line writes {path.name}. Run the install on its own.")
         if path.name == "pyproject.toml":
             install.locals.append(str(path.parent))
         else:
@@ -850,7 +936,7 @@ class Finder:
         action, rest = words[0].text, words[1:]
         kept = self.folder
         folder = [v for n, v in early if n in {"--directory", "--project"}]
-        if folder and action in {"pip", "run", "add", "sync"}:
+        if folder and action not in {"python", "self", "cache", "help", "init"}:
             self.folder = self.path(folder[-1])
         check_sources(early)
         try:
@@ -858,6 +944,8 @@ class Finder:
                 options, words = options_and_rest(rest, UV_VALUES)
                 if words and words[0].text == "install":
                     self.python_packages(options + self.editable(rest), words[1:])
+                    if self.installs:
+                        self.installs[-1].options.append("uv")
                 elif words and words[0].text == "sync":
                     self.settled()
                     check_sources(options)
@@ -877,6 +965,20 @@ class Finder:
                 self.uv_run(command, rest, depth)
             elif action in {"add", "sync"}:
                 self.uv_project(action, rest)
+            elif action in {"remove", "lock", "tree", "export"} or (
+                action == "version" and len(rest) > 0
+            ):
+                # Each of these works the project's packages out again, and most install them.
+                options, _ = options_and_rest(rest, UV_VALUES)
+                if not {"--help", "-h", "--script"} & {name for name, _ in options}:
+                    self.settled(quick=True)
+                    extra = picked(options, PICKS | {"--frozen"})
+                    quick = action != "remove" and not picked(options, PICKS)
+                    found = Install("uv-project", self.folder, action="sync", options=extra)
+                    found.quick = quick
+                    self.installs.append(found)
+            elif action == "build":
+                self.builds(rest)
         finally:
             self.folder = kept
 
@@ -888,6 +990,13 @@ class Finder:
             for i, word in enumerate(rest[:-1])
             if word.text in {"-e", "--editable"}
         ]
+
+    def builds(self, rest: list[Word]) -> None:
+        """`uv build` and `python -m build` install the project's build tools first."""
+        _, words = options_and_rest(rest, UV_VALUES | {"--outdir", "-o", "--out-dir"})
+        self.settled()
+        place = words[0].text if words else "."
+        self.installs.append(Install("python", self.folder, locals=[place], action="build"))
 
     def uv_project(self, action: str, rest: list[Word]) -> None:
         options, words = options_and_rest(rest, UV_VALUES)
@@ -915,9 +1024,13 @@ class Finder:
         if found.files or found.locals:
             self.installs.append(found)
         # What else can change the versions uv picks.
-        keep = {"--prerelease", "--resolution", "--upgrade-package", "-P", "--optional",
-                "--group", "--upgrade", "-U", "--dev", "--bounds"}  # fmt: skip
-        extra = [x for n, v in options if n in keep for x in ([n, v] if v else [n])]
+        keep = PICKS | {"--frozen"}
+        if action == "add":
+            keep |= {"--optional", "--group", "--dev", "--bounds", "--extra"}
+        extra = picked(options, keep)
+        for name, value in options:
+            if name in {"-c", "--constraint", "--constraints"}:
+                extra += ["--constraints", str(self.path(value))]
         self.installs.append(
             Install("uv-project", self.folder, found.specs, action=action, options=extra)
         )
@@ -932,6 +1045,8 @@ class Finder:
         if "--offline" not in names:
             self.python_packages(options, [], quick=True)
         script = next((value for name, value in options if name in {"--script", "-s"}), "")
+        if "# /// script" in self.whole:
+            raise Blocked("the same line writes the script and its packages. Save the file first.")
         if words and re.match(r"https?://", words[0].text):
             raise Blocked(f"it downloads a script and runs it unread. {OWNER}")
         if not script and words and words[0].text.endswith(".py"):
@@ -943,7 +1058,11 @@ class Finder:
             self.installs.append(Install("python", self.folder, needs))
         elif not names & {"--no-project", "--no-sync", "--offline"}:
             self.settled(quick=True)
-            self.installs.append(Install("uv-project", self.folder, action="sync", quick=True))
+            extra = picked(options, PICKS | {"--frozen"})
+            quick = not picked(options, PICKS)
+            self.installs.append(
+                Install("uv-project", self.folder, action="sync", quick=quick, options=extra)
+            )
         if {"-m", "--module"} & names:
             module = next(value for name, value in options if name in {"-m", "--module"})
             words = [Word("python"), Word("-m"), Word(module), *words]
@@ -971,21 +1090,21 @@ class Finder:
         early, words = options_and_rest(rest, NPM_VALUES, stop_at_first=True)
         if not words:
             return
-        action = words[0].text
-        if action in {"exec", "x"}:
+        action = npm_action(words[0].text)
+        if action == "exec":
             self.npx(words[1:])
             return
         options, names = options_and_rest(words[1:], NPM_VALUES)
         options = early + options
-        if action in {"init", "create", "innit"}:
+        if action == "init":
             if names:
                 self.npm_specs([Word(create_name(names[0].text), names[0].dynamic)])
             return
-        install = set("install i in ins inst insta instal add isnt isnta isntal isntall".split())
-        clean = {"ci", "clean-install", "ic", "install-clean", "install-ci-test", "cit"}
-        update = {"update", "up", "upgrade", "udpate"}
-        fixes = action == "audit" and names and names[0].text == "fix"
-        if not (action in install | clean | update or fixes):
+        fixes = action == "audit"
+        if not action or (fixes and (not names or names[0].text != "fix")):
+            return
+        if action == "link":
+            self.npm_specs([word for word in names if not re.match(r"^[./~]", word.text)])
             return
         if {n for n, _ in options} & {"--help", "-h"}:
             return
@@ -1002,15 +1121,15 @@ class Finder:
                 self.npm_specs(names)
                 return
             self.settled()
-            specs = [self.npm_spec(word) for word in names if not fixes]
-            verb = "audit" if fixes else "update" if action in update else "install"
-            verb = "ci" if action in clean else verb
+            specs = [self.npm_spec(word) for word in names] if action == "install" else []
+            # Taking a package out also installs whatever else is missing.
+            verb = "install" if action == "uninstall" else action
             self.installs.append(
                 Install(
                     "npm-project", self.folder,
-                    [] if verb == "update" else [s for s in specs if s],
+                    specs,
                     action=verb,
-                    options=[n for n, _ in options if n in {"--legacy-peer-deps", "--force", "-f"}],
+                    options=picked(options, NPM_PICKS),
                 )
             )  # fmt: skip
         finally:
@@ -1105,6 +1224,7 @@ def run_tool(arguments: list[str], folder: Path, fine: tuple[int, ...] = (0,)) -
         for key, value in os.environ.items()
         if not re.match(r"(UV|PIP|npm_config|VIRTUAL_ENV|CONDA)", key, re.I)
         or re.search(r"proxy|cert|cafile|cache|tls|userconfig", key, re.I)
+        or re.search(r"resolution|prerelease|constraint|override", key, re.I)
     }
     keep.update(UV_NO_PROGRESS="1", NO_COLOR="1", UV_PYTHON_DOWNLOADS="never")
     keep.update(UV_HTTP_TIMEOUT="15", UV_HTTP_RETRIES="1", GIT_TERMINAL_PROMPT="0")
@@ -1189,12 +1309,45 @@ def check_settings(install: Install) -> None:
         files += [f"{roaming}/uv/uv.toml", "~/.config/uv/uv.toml"]
         files += [folder / ".venv" / name for folder in above for name in ("pip.conf", "pip.ini")]
         files += [folder / name for folder in above for name in ("uv.toml", "pyproject.toml")]
-    setting = r"^\s*(?:(?:extra-)?index-url|find-links|(?:@[\w.~-]+:)?registry|url)\s*=\s*(.+)$"
+    setting = r"^\s*(?:(?:extra-)?index-url|find-links|(?:@[\w.~-]+:)?registry)\s*=\s*(.+)$"
     for path in files:
-        for value in re.findall(setting, config_text(path), re.M):
-            places = re.findall(r"[^\s\"'\[\],]+", value.split(" #")[0])
-            if any(place.rstrip("/") not in OFFICIAL for place in places):
-                raise Blocked(f"`{Path(path).name}` takes packages from another place. {OWNER}")
+        text = config_text(path)
+        if str(path).endswith(".toml"):
+            places = uv_places(text)
+        else:
+            values = [value.split(" #")[0] for value in re.findall(setting, text, re.M)]
+            places = [p for value in values for p in re.findall(r"[^\s\"',]+", value)]
+        if any(place.rstrip("/") not in OFFICIAL for place in places):
+            raise Blocked(f"`{Path(path).name}` takes packages from another place. {OWNER}")
+
+
+def uv_settings(text: str) -> dict:
+    """uv's own settings, from a uv.toml or from pyproject.toml's [tool.uv]."""
+    if not tomllib:
+        return {}
+    try:
+        whole = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    if "project" in whole or "tool" in whole or "build-system" in whole:
+        return whole.get("tool", {}).get("uv", {})
+    return whole
+
+
+def uv_places(text: str) -> list[str]:
+    """Every address that uv's settings take packages from."""
+    if not tomllib:  # read it line by line, and only the names that can't mean anything else
+        names = r"^\s*(?:(?:extra-)?index-url|find-links|index)\s*=\s*(\[[^\]]*\]|.+)$"
+        tables = r"^\[\[(?:tool\.uv\.)?index\]\]\s*$(?:\n(?!\[).*)*"
+        found = re.findall(names, text, re.M) + re.findall(tables, text, re.M)
+        return [url for part in found for url in re.findall(r"\w+://[^\s\"']+", part)]
+    settings = uv_settings(text)
+    places = [index.get("url", "") for index in settings.get("index", [])]
+    for table in (settings, settings.get("pip", {})):
+        for name in ("index-url", "extra-index-url", "find-links"):
+            value = table.get(name, [])
+            places += [value] if isinstance(value, str) else value
+    return places
 
 
 def locked_python(text: str) -> tuple[set[Package], list[str]]:
@@ -1226,9 +1379,52 @@ def locked_python(text: str) -> tuple[set[Package], list[str]]:
     return packages, elsewhere
 
 
+def locked_direct(text: str) -> set[str]:
+    """What a uv.lock says the project itself asks for."""
+    blocks = re.split(r"^\[\[package\]\]\s*$", text, flags=re.M)[1:]
+    own = [b for b in blocks if re.search(r"^source = \{ (editable|virtual|directory) =", b, re.M)]
+    return {clean_name(name) for block in own for name in re.findall(r'\{ name = "([^"]+)"', block)}
+
+
+def locked_builds(text: str) -> set[str]:
+    """Packages in a uv.lock with nothing ready-made, so this machine has to build them."""
+    blocks = re.split(r"^\[\[package\]\]\s*$", text, flags=re.M)[1:]
+    own = [b for b in blocks if re.search(r"^sdist = ", b, re.M) and "\nwheels = [" not in b]
+    return {name for b in own for name in re.findall(r'^name = "([^"]+)"', b, re.M)[:1]}
+
+
+def build_tools(text: str) -> list[str]:
+    """What pyproject.toml needs installed before the project itself can be built."""
+    table = re.search(r"^\[build-system\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
+    if not table:
+        return []
+    items = r"""(?:"[^"]*"|'[^']*'|[^\]"'])*"""
+    listed = re.search(rf"^requires\s*=\s*\[({items})\]", table[1], re.M)
+    found = re.findall(r'"([^"]+)"|\'([^\']+)\'', listed[1]) if listed else []
+    needs = [a or b for a, b in found]
+    for need in needs:
+        if not is_python_spec(need):
+            raise Blocked(f"the project's build needs `{need}`, which isn't from PyPI. {OWNER}")
+    return needs
+
+
+def old_npm_lock(entries: dict[str, dict], place: str = "") -> dict[str, dict]:
+    """npm 6 nested its packages. Give them the paths that npm 7 and later write."""
+    found = {}
+    for name, entry in entries.items():
+        path = f"{place}node_modules/{name}"
+        version = str(entry.get("version", ""))
+        link = version if re.search(r"[:/]", version) else entry.get("resolved")
+        found[path] = {"version": version, **({"resolved": link} if link else {})}
+        found.update(old_npm_lock(entry.get("dependencies") or {}, path + "/"))
+    return found
+
+
 def locked_npm(text: str) -> tuple[set[Package], list[str]]:
     packages, elsewhere = set(), []
-    for path, entry in (json.loads(text).get("packages") or {}).items():
+    lock = json.loads(text)
+    entries = lock.get("packages") or old_npm_lock(lock.get("dependencies") or {})
+    for path, entry in entries.items():
         if "node_modules/" not in path or entry.get("link"):
             continue
         name = entry.get("name") or path.rpartition("node_modules/")[2]
@@ -1253,31 +1449,42 @@ def resolve_python(install: Install) -> set[Package]:
             if not project.is_file():
                 raise Blocked(f"`{local}` has no pyproject.toml, so its packages can't be read.")
             copied = folder / f"local{number}"
-            copied.mkdir()
             text = project.read_text(encoding="utf-8")
+            lines += build_tools(text)
+            if install.action == "build":
+                continue
+            copied.mkdir()
             (copied / "pyproject.toml").write_text(plain_version(text), encoding="utf-8")
         wanted = folder / "wanted.in"
         wanted.write_text("\n".join(lines) + "\n", encoding="utf-8")
         uv = find_tool("uv")
         if uv:
+            copied = sorted(folder.glob("local*/pyproject.toml"))
             inputs = [str(wanted)] if lines else []
-            inputs += [str(p) for p in sorted(folder.glob("local*/pyproject.toml"))]
+            inputs += [str(path) for path in copied]
             command = [uv, "pip", "compile", "--no-config", "--no-header", "--no-annotate",
                        "--no-build", "--quiet", "--default-index", PYPI + "/simple"]  # fmt: skip
             command += ["--python-version", version] if version else []
-            command += ["--prerelease", "allow"] if install.options else []
-            command += ["--all-extras"] if install.locals else []
+            command += pick_options(install, folder)
+            command += ["--all-extras"] if copied else []
             text = run_tool([*command, *inputs], folder)
-            pairs = re.findall(r"^([\w.-]+)(?:\[[^\]]*\])?==([^\s;\\]+)", text, re.M)
+            pairs = []
+            for line in text.splitlines():
+                found = re.match(r"^([\w.-]+)(?:\[[^\]]*\])?==([^\s;\\]+)", line)
+                if found:
+                    pairs.append(found.groups())
+                elif line.strip() and not line.strip().startswith(("#", "--hash")):
+                    raise Blocked(f"`{line.strip()}` doesn't come from PyPI. {OWNER}")
         else:
-            if install.locals:
-                raise Blocked("uv is needed to check a local project, and it isn't here.")
+            if install.locals or install.options not in ([], ["--prerelease", "allow"]):
+                raise Blocked("uv is needed to check this install, and it isn't here.")
             report = folder / "report.json"
             certificate = [x for c in [os.environ.get("PIP_CERT")] if c for x in ("--cert", c)]
             command = [sys.executable, "-m", "pip", "install", "--dry-run", "--quiet",
                        "--ignore-installed", "--only-binary", ":all:", "--isolated",
                        "--disable-pip-version-check", "--index-url", PYPI + "/simple",
                        "--retries", "1", "--timeout", "15", *certificate,
+                       *(["--pre"] if install.options else []),
                        "--report", str(report), "-r", str(wanted)]  # fmt: skip
             run_tool(command, folder)
             found = json.loads(report.read_text(encoding="utf-8"))["install"]
@@ -1285,16 +1492,44 @@ def resolve_python(install: Install) -> set[Package]:
     return {Package("pypi", clean_name(name), number) for name, number in pairs}
 
 
-def read_requirements(path: Path, seen: frozenset[Path] = frozenset()) -> list[str]:
-    path = path.resolve()
-    if path in seen:
-        return []
+def pick_options(install: Install, scratch: Path) -> list[str]:
+    """The options that change what gets picked, with copies of the files they name."""
+    options = [option for option in install.options if option != "uv"]
+    for i, option in enumerate(options):
+        if option in {"--constraint", "--override"}:
+            copy = scratch / f"limits{i}.txt"
+            copy.write_text("\n".join(read_requirements(Path(options[i + 1]))), encoding="utf-8")
+            options[i + 1] = str(copy)
+    project = nearest(install.folder, "pyproject.toml") if "uv" in install.options else None
+    if project:  # `uv pip` follows these two lists of the project it stands in
+        settings = uv_settings(config_text(project / "pyproject.toml"))
+        for name in ("override", "constraint"):
+            lines = settings.get(f"{name}-dependencies", [])
+            if lines:
+                copy = scratch / f"{name}.txt"
+                copy.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                options += [f"--{name}", str(copy)]
+    return options
+
+
+def file_text(path: Path) -> str | None:
     try:
         data = path.read_bytes()
         wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")  # Windows PowerShell's `>`
-        text = data.decode("utf-16" if wide else "utf-8-sig")
+        return data.decode("utf-16" if wide else "utf-8-sig")
     except (OSError, UnicodeDecodeError):
-        raise Blocked(f"`{path.name}` can't be read.") from None
+        return None
+
+
+def read_requirements(
+    path: Path, seen: frozenset[Path] = frozenset(), reader: Callable = file_text
+) -> list[str]:
+    path = path.resolve()
+    if path in seen:
+        return []
+    text = reader(path)
+    if text is None:
+        raise Blocked(f"`{path.name}` can't be read.")
     lines = []
     for raw in re.sub(r"\\\r?\n", " ", text).splitlines():
         line = re.sub(r"(^|\s)#.*$", "", raw).strip()
@@ -1303,14 +1538,16 @@ def read_requirements(path: Path, seen: frozenset[Path] = frozenset()) -> list[s
             continue
         included = re.match(r"(?:-r|--requirement|-c|--constraint)[\s=]*(.+)$", line)
         if included:
-            lines += read_requirements(path.parent / included[1], seen | {path})
+            lines += read_requirements(path.parent / included[1], seen | {path}, reader)
         elif re.match(r"(-i|--index-url|--extra-index-url|-f|--find-links)(?![\w-])", line):
             if line.split()[-1].split("=")[-1].rstrip("/") not in OFFICIAL:
                 raise Blocked(f"`{path.name}` takes packages from another place. {OWNER}")
-        elif re.search(r"://|^-e|^\.|^/|\s@\s", line):
+        elif re.search(r"://|^-e|^--editable|^\.|^/|\s@\s|^--no-binary", line):
             raise Blocked(f"`{path.name}` has a line that isn't from PyPI: `{line}`. {OWNER}")
         elif not line.startswith("-"):
             lines.append(line)
+        elif not re.match(r"--(only-binary|pre|prefer-binary|require-hashes|trusted-host)", line):
+            raise Blocked(f"`{path.name}` has an option this check doesn't know: `{line}`.")
     return lines
 
 
@@ -1342,7 +1579,47 @@ def nearest(folder: Path, name: str) -> Path | None:
     return None
 
 
-def resolve_uv_project(install: Install, project: Path) -> tuple[set[Package], list[str]]:
+def uv_root(folder: Path) -> Path | None:
+    """The project a uv command works on: the workspace's root, if it sits in one."""
+    project = nearest(folder, "pyproject.toml")
+    for parent in project.parents if project else []:
+        if (parent / "pyproject.toml").is_file() and project / "pyproject.toml" in member_files(
+            parent
+        ):
+            return parent
+    return project
+
+
+def member_files(project: Path) -> list[Path]:
+    """The pyproject.toml of each package in a uv workspace."""
+    text = (project / "pyproject.toml").read_text(encoding="utf-8")
+    listed = r"^\[tool\.uv\.workspace\].*?^members\s*=\s*\[([^\]]*)\]"
+    members = re.search(listed, text, re.M | re.S)
+    patterns = re.findall(r"[\"']([^\"']+)[\"']", members[1]) if members else []
+    return [f for p in patterns for f in project.glob(p.rstrip("/") + "/pyproject.toml")]
+
+
+def ready_made(uv: str, folder: Path, version: str) -> None:
+    """Stop if this machine would have to build any package in the uv.lock."""
+    export = [uv, "export", "--frozen", "--quiet", "--no-emit-workspace", "--no-hashes",
+              "--no-annotate", "--no-header"]  # fmt: skip
+    try:
+        text = run_tool([*export, "--all-extras", "--all-groups"], folder)
+    except Blocked:  # some extras can't be used together
+        text = run_tool(export, folder)
+    lines = [line for line in text.splitlines() if re.match(r"[\w.-]+(\[.*\])?==", line)]
+    (folder / "locked.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    command = [uv, "pip", "compile", "--no-config", "--no-header", "--no-annotate", "--quiet",
+               "--no-build", "--no-deps", "--default-index", PYPI + "/simple"]  # fmt: skip
+    command += ["--python-version", version] if version else []
+    run_tool([*command, "locked.txt"], folder)
+
+
+def resolve_uv_project(install: Install, project: Path) -> str:
+    """The uv.lock that the command would install from."""
+    frozen = "--frozen" in install.options  # it takes the lock as it stands
+    if frozen and not (project / "uv.lock").is_file():
+        raise Blocked("there's no uv.lock here, so `--frozen` can't work.")
     with tempfile.TemporaryDirectory(prefix="install-check-") as scratch:
         folder = Path(scratch)
         text = (project / "pyproject.toml").read_text(encoding="utf-8")
@@ -1350,25 +1627,51 @@ def resolve_uv_project(install: Install, project: Path) -> tuple[set[Package], l
         for name in ("uv.lock", "uv.toml"):
             if (project / name).is_file():
                 shutil.copyfile(project / name, folder / name)
-        members = re.search(
-            r"^\[tool\.uv\.workspace\].*?^members\s*=\s*\[([^\]]*)\]", text, re.M | re.S
-        )
-        for pattern in re.findall(r"[\"']([^\"']+)[\"']", members[1]) if members else []:
-            for found in project.glob(pattern.rstrip("/") + "/pyproject.toml"):
-                copied = folder / found.relative_to(project)
-                copied.parent.mkdir(parents=True, exist_ok=True)
-                body = plain_version(found.read_text(encoding="utf-8"))
-                copied.write_text(body, encoding="utf-8")
+        for found in member_files(project):
+            copied = folder / found.relative_to(project)
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            copied.write_text(plain_version(found.read_text(encoding="utf-8")), encoding="utf-8")
         uv = find_tool("uv")
         if not uv:
             raise Blocked("uv isn't here, so the project's packages can't be worked out.")
         if install.action == "add" and install.specs:
             run_tool([uv, "add", "--quiet", "--no-sync", "--no-build", *install.options,
                       "--", *install.specs], folder)  # fmt: skip
-        else:
-            upgrade = [o for o in install.options if o in {"--upgrade", "-U"}]
-            run_tool([uv, "lock", "--quiet", "--no-build", *upgrade], folder)
-        return locked_python((folder / "uv.lock").read_text(encoding="utf-8"))
+        elif not frozen:
+            run_tool([uv, "lock", "--quiet", "--no-build", *install.options], folder)
+        lock = (folder / "uv.lock").read_text(encoding="utf-8")
+        if locked_python(lock)[0] - locked_python(approved(project, "uv.lock") or "")[0]:
+            ready_made(uv, folder, venv_version(project))
+        return lock
+
+
+NPM_NAMES = {
+    "install": "add i in ins inst insta instal isnt isnta isntal isntall it install-test",
+    "ci": "clean-install ic install-clean isntall-clean cit clean-install-test sit install-ci-test",
+    "update": "up upgrade udpate",
+    "dedupe": "ddp",
+    "uninstall": "unlink remove rm r un",
+    "link": "ln",
+    "exec": "x",
+    "init": "create innit",
+    "audit": "",
+    "": "access adduser add-user author bugs c cache completion config deprecate diff dist-tag"
+    " dist-tags docs doctor edit explain explore find find-dupes fund get help help-search hlep"
+    " home hook info issues la list ll login logout ls ogr org outdated owner pack ping pkg prefix"
+    " profile prune publish query rb rebuild repo restart root rum run run-script s sbom se search"
+    " set show shrinkwrap star stars start stop t team test token tst unpublish unstar urn v"
+    " verison version view whoami why",
+}
+
+
+def npm_action(word: str) -> str:
+    """What npm takes a word for. It also accepts any clear shortening of a name."""
+    word = re.sub(r"[A-Z]", lambda capital: "-" + capital[0].lower(), word)
+    meaning = {name: main for main, names in NPM_NAMES.items() for name in [main, *names.split()]}
+    if word in meaning:
+        return meaning[word]
+    fits = {meaning[name] for name in meaning if word and name.startswith(word)}
+    return next((main for main in fits if main), "")
 
 
 def npm_command() -> list[str]:
@@ -1384,6 +1687,32 @@ def npm_command() -> list[str]:
     return [npm]
 
 
+def npm_settings(options: list[str]) -> list[str]:
+    """The options that change what npm picks, as lines for a .npmrc."""
+    lines = []
+    for i, option in enumerate(options):
+        if option in {"--tag", "--before"} and i + 1 < len(options):
+            lines.append(f"{option[2:]}={options[i + 1]}")
+        elif option == "--legacy-peer-deps":
+            lines.append("legacy-peer-deps=true")
+        elif option in {"--force", "-f"}:
+            lines.append("force=true")
+        elif option == "--no-package-lock" or options[i : i + 2] == ["--package-lock", "false"]:
+            lines.append("package-lock=false")
+    return lines
+
+
+def npm_root(folder: Path) -> Path | None:
+    """The project npm works on: the workspace's root, if it sits in one."""
+    project = nearest(folder, "package.json")
+    for parent in project.parents if project else []:
+        listed = json.loads(config_text(parent / "package.json") or "{}").get("workspaces") or []
+        patterns = listed.get("packages", []) if isinstance(listed, dict) else listed
+        if any(project in parent.glob(pattern.rstrip("/")) for pattern in patterns):
+            return parent
+    return project
+
+
 def resolve_npm(install: Install, project: Path | None) -> tuple[set[Package], list[str]]:
     with tempfile.TemporaryDirectory(prefix="install-check-") as scratch:
         folder = Path(scratch)
@@ -1396,14 +1725,11 @@ def resolve_npm(install: Install, project: Path | None) -> tuple[set[Package], l
             return locked_npm(lock.read_text(encoding="utf-8-sig"))
         settings = [f"registry={NPM}/", "fetch-retries=1", "fetch-timeout=15000"]
         settings += ["fetch-retry-mintimeout=1000", "fetch-retry-maxtimeout=2000"]
-        if "--legacy-peer-deps" in install.options:
-            settings.append("legacy-peer-deps=true")
-        if {"--force", "-f"} & set(install.options):
-            settings.append("force=true")
+        settings += npm_settings(install.options)
         if project:
             manifest = json.loads((project / "package.json").read_text(encoding="utf-8-sig"))
             for name in ("package-lock.json", "npm-shrinkwrap.json"):
-                if (project / name).is_file():
+                if (project / name).is_file() and "package-lock=false" not in settings:
                     shutil.copyfile(project / name, folder / name)
             if (project / ".npmrc").is_file():
                 for line in (project / ".npmrc").read_text(encoding="utf-8").splitlines():
@@ -1422,7 +1748,8 @@ def resolve_npm(install: Install, project: Path | None) -> tuple[set[Package], l
             for group in ("devDependencies", "optionalDependencies", "peerDependencies"):
                 if version or group != "peerDependencies":
                     manifest.get(group, {}).pop(name, None)
-            wanted[name] = version or "latest"
+            tag = next((s[4:] for s in settings if s.startswith("tag=")), "latest")
+            wanted[name] = version or tag
         manifest.pop("scripts", None)
         (folder / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
         (folder / ".npmrc").write_text("\n".join(settings) + "\n", encoding="utf-8")
@@ -1430,6 +1757,10 @@ def resolve_npm(install: Install, project: Path | None) -> tuple[set[Package], l
         fixing = verb[0] == "audit"  # it answers 1 when some problems have no fix
         safely = ["--package-lock-only", "--ignore-scripts", "--no-fund"]
         safely += [] if fixing else ["--no-audit"]
+        if "package-lock=false" in settings:  # work it out afresh, but still write it down here
+            settings_file = folder / ".npmrc"
+            lines = [line for line in settings if line != "package-lock=false"]
+            settings_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         run_tool([*npm_command(), *verb, *safely], folder, (0, 1) if fixing else (0,))
         locks = [folder / name for name in ("npm-shrinkwrap.json", "package-lock.json")]
         lock = next((path for path in locks if path.is_file()), None)
@@ -1683,6 +2014,15 @@ def cache_file(install: Install, folder: Path) -> Path | None:
                 digest.update(path.read_bytes() if path.is_file() else b"-")
         for path in install.files:
             digest.update("\n".join(read_requirements(path)).encode())
+            digest.update(merged_requirements(path).encode())
+        for option in install.options:
+            if os.path.isabs(option):  # a list of limits
+                digest.update((file_text(Path(option)) or "-").encode())
+        members = member_files(folder) if install.kind == "uv-project" else []
+        members += [Path(folder, local) / "pyproject.toml" for local in install.locals]
+        for path in members:
+            digest.update((file_text(path) or "-").encode())
+            digest.update((approved(path.parent, path.name) or "-").encode())
         names = ("pyproject.toml", "package.json", "uv.lock", "package-lock.json")
         for place in [(folder, n) for n in names if install.kind.endswith("project")] + [
             (path.resolve().parent, path.name) for path in install.files
@@ -1692,7 +2032,7 @@ def cache_file(install: Install, folder: Path) -> Path | None:
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache")
         place = Path(base) / "install-check"
         place.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    except (OSError, Blocked):
         return None
     return place / digest.hexdigest()
 
@@ -1700,8 +2040,10 @@ def cache_file(install: Install, folder: Path) -> Path | None:
 def check(install: Install) -> str:
     """Check one install. Returns a note, or raises Blocked."""
     folder: Path | None = install.folder
+    if install.kind in DOWNLOADERS:
+        return check_downloader(install)
     if install.kind == "uv-project":
-        folder = nearest(install.folder, "pyproject.toml")
+        folder = uv_root(install.folder)
         if folder is None:
             if install.quick:
                 return ""
@@ -1711,13 +2053,13 @@ def check(install: Install) -> str:
             if not re.search(r"^\s*\[(project|dependency-groups|tool\.uv)\b", text, re.M):
                 return ""
             # Ordinary test runs: the owner already merged exactly these packages.
+            lists = [folder / "pyproject.toml", folder / "uv.lock", *member_files(folder)]
             if (folder / "uv.lock").is_file() and all(
-                same_text(folder / n, approved(folder, n, merged=True))
-                for n in ("pyproject.toml", "uv.lock")
+                same_text(path, approved(path.parent, path.name, merged=True)) for path in lists
             ):
                 return ""
     elif install.kind == "npm-project":
-        folder = nearest(install.folder, "package.json")
+        folder = npm_root(install.folder)
         if folder is None and not install.specs:
             raise Blocked("there's no package.json here to install from.")
     check_settings(install)
@@ -1736,15 +2078,31 @@ def check(install: Install) -> str:
     if install.kind == "python":
         packages = resolve_python(install)
         for path in install.files:
-            old = direct("python", approved(path.resolve().parent, path.name))
+            old = direct("python", merged_requirements(path))
             now = direct("python", "\n".join(read_requirements(path)))
             asked |= {name for line, name in now.items() if line not in old}
+        for local in install.locals:
+            place = Path(install.folder, local)
+            asked |= new_names("uv-project", place, "pyproject.toml")
+        skipped_sources(install)
         known: set[str] = set()
     else:
         manifest, lock = "pyproject.toml", "uv.lock"
         if install.kind == "uv-project" and folder:
-            packages, elsewhere = resolve_uv_project(install, folder)
-            already, places = locked_python(approved(folder, lock) or "")
+            text, merged = resolve_uv_project(install, folder), approved(folder, lock) or ""
+            packages, elsewhere = locked_python(text)
+            already, places = locked_python(merged)
+            asked |= locked_direct(text) - locked_direct(merged) if merged else set()
+            unbuilt = locked_builds(text) - locked_builds(merged)
+            if unbuilt:
+                raise Blocked(
+                    f"{listed(sorted(unbuilt))} has to be built on this machine, which runs its"
+                    f" code before anything can be checked. {OWNER}"
+                )
+            tools = resolve_build_tools(folder)
+            packages |= tools
+            if approved(folder, manifest) is not None:
+                already |= set() if new_tools(folder) else tools
         else:
             manifest, lock = "package.json", "package-lock.json"
             inside = folder if install.kind == "npm-project" else None
@@ -1752,9 +2110,9 @@ def check(install: Install) -> str:
             if inside:
                 already, places = locked_npm(approved(inside, lock) or "{}")
         if folder and install.kind.endswith("project"):
-            old = direct(install.kind, approved(folder, manifest))
-            now = direct(install.kind, (folder / manifest).read_text(encoding="utf-8-sig"))
-            asked |= {name for line, name in now.items() if line not in old}
+            asked |= new_names(install.kind, folder, manifest)
+            for path in member_files(folder) if manifest == "pyproject.toml" else []:
+                asked |= new_names(install.kind, path.parent, path.name)
         known = {package.name for package in already}
     if not asked and not already:
         already = packages  # the owner merged this list, so only malware matters
@@ -1769,6 +2127,99 @@ def check(install: Install) -> str:
     return note
 
 
+def new_names(kind: str, folder: Path, manifest: str) -> set[str]:
+    """What a package list names that the main branch's copy doesn't, or not that way."""
+    old = direct(kind, approved(folder, manifest))
+    now = direct(kind, (folder / manifest).read_text(encoding="utf-8-sig"))
+    return {name for line, name in now.items() if line not in old}
+
+
+def merged_requirements(path: Path) -> str:
+    """A requirements file as the main branch has it, with the files it includes."""
+    try:
+        lines = read_requirements(path, reader=lambda p: approved(p.resolve().parent, p.name))
+    except Blocked:  # it isn't there
+        return ""
+    return "\n".join(lines)
+
+
+def skipped_sources(install: Install) -> None:
+    """Stop when the newest release would be built here, which the lookup had to step over."""
+    for spec in install.specs:
+        if re.search(r"[<=~]|;", spec.replace(">=", "")):
+            continue  # it names a version, so the lookup saw the one that gets installed
+        name = clean_name(spec_name(spec))
+        address = f"{PYPI}/simple/{urllib.parse.quote(name)}/"
+        listing = fetch(address, accept="application/vnd.pypi.simple.v1+json") or {}
+        stable = [v for v in listing.get("versions", []) if re.fullmatch(r"[\d.]+(\.post\d+)?", v)]
+        if not stable:
+            continue
+        newest = max(stable, key=version_key)
+        start = re.compile(rf"[\w.-]+-{re.escape(newest)}(-|\.tar|\.zip)")
+        files = [f for f in listing.get("files", []) if start.match(f["filename"])]
+        files = [f["filename"] for f in files if not f.get("yanked")]
+        if files and not any(file.endswith(".whl") for file in files):
+            raise Blocked(
+                f"{name} {newest} has to be built on this machine, which runs its code before"
+                f" anything can be checked. {OWNER}"
+            )
+
+
+def resolve_build_tools(project: Path) -> set[Package]:
+    files = [project / "pyproject.toml", *member_files(project)]
+    needs = [need for f in files for need in build_tools(f.read_text(encoding="utf-8"))]
+    return (
+        resolve_python(Install("python", project, list(dict.fromkeys(needs)))) if needs else set()
+    )
+
+
+def new_tools(project: Path) -> bool:
+    text = (project / "pyproject.toml").read_text(encoding="utf-8")
+    return build_tools(text) != build_tools(approved(project, "pyproject.toml") or "")
+
+
+def other_changes(folder: Path, *names: str) -> bool:
+    """Whether any of these files, anywhere in the repo, isn't as the main branch has it."""
+    anywhere = [f":(top,glob)**/{name}" for name in names]
+    changed = [
+        git(folder, "diff", "--name-only", branch, "--", *anywhere)
+        for branch in ("origin/HEAD", "origin/main", "origin/master")
+    ]
+    new = git(folder, "ls-files", "--others", "--exclude-standard", "--", *anywhere)
+    return bool(next((text for text in changed if text is not None), "") or new)
+
+
+def check_downloader(install: Install) -> str:
+    """Let a cargo or go build through only when it has nothing new to fetch."""
+    manifest, lock, _ = DOWNLOADERS[install.kind]
+    folder = nearest(install.folder, manifest)
+    if folder is None:
+        return ""
+    place = nearest(folder, lock) or folder
+    files = [(folder, manifest), (place, manifest), (place, lock)]
+    if not other_changes(folder, manifest, lock) and all(
+        same_text(at / n, approved(at, n, merged=True)) for at, n in files
+    ):
+        return ""
+    lists = config_text(folder / manifest)
+    locked = config_text(place / lock)
+    if install.kind == "cargo":
+        # A package from a registry or a link has a source. The project's own have none.
+        fetches = bool(re.search(r"^source\s*=", locked, re.M)) or (
+            not locked and bool(re.search(r"^\[.*(dependencies|workspace)", lists, re.M))
+        )
+        ready = "Ask the owner to run `cargo fetch`, then add --offline."
+    else:
+        fetches = bool(re.search(r"^\s*require\b", lists, re.M))
+        ready = "Ask the owner to run `go mod download`."
+    if fetches:
+        raise Blocked(
+            f"{manifest} lists packages that aren't on the main branch yet, and this check can't"
+            f" look those up. {ready}"
+        )
+    return ""
+
+
 def merged_files(install: Install) -> bool:
     if install.kind == "uv-project" or install.locals:
         return False
@@ -1781,7 +2232,11 @@ def review(command: str, folder: Path, powershell: bool = False) -> str:
     finder.read(command)
     if finder.installs:
         for name, value in os.environ.items():
-            finder.setting(name, value)
+            if re.search(r"INDEX|REGISTRY|FIND_LINKS|FROZEN", name, re.I):
+                finder.setting(name, value)
+        if finder.frozen:
+            for install in finder.installs:
+                install.options += ["--frozen"] if install.kind == "uv-project" else []
     notes = []
     for install in finder.installs:
         try:

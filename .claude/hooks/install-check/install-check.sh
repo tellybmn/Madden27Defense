@@ -5,7 +5,7 @@
 here=$(dirname "$0")
 input=$(cat)
 
-names='m?pip[0-9.]*|uvx?|pipx|poetry|pdm|conda|mamba|micromamba|npm|npx|pnpm|pnpx|yarn|bunx?|cargo|go|gem|brew|winget|choco|scoop|apt|apt-get|easy_install|pipenv|rye|pixi|hatch|deno|bundle|composer|dnf|yum|apk|pacman|snap|install-module|install-package|setup\.py|curl|wget|iwr|irm|iex|invoke-webrequest|invoke-restmethod|invoke-expression'
+names='m?pip[0-9.]*|pip-sync|-m *build|uvx?|pipx|poetry|pdm|conda|mamba|micromamba|npm|npx|pnpm|pnpx|yarn|bunx?|cargo|go|gem|brew|winget|choco|scoop|apt|apt-get|easy_install|pipenv|rye|pixi|hatch|deno|bundle|composer|dnf|yum|apk|pacman|snap|install-module|install-package|setup\.py|curl|wget|iwr|irm|iex|invoke-webrequest|invoke-restmethod|invoke-expression'
 # The command arrives as JSON, where a line break is \n and a backslash is \\.
 flat=$(printf '%s' "$input" | sed 's/\\\\/\//g; s/\\[nrt]/ /g')
 printf '%s' "$flat" | grep -Eiq "(^|[^[:alnum:]_])($names)([^[:alnum:]_]|\$)" || exit 0
