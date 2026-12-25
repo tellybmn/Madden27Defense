@@ -16,7 +16,7 @@ When a command would install something with pip, uv or npm, it works out every p
 - the package being added has a known security problem, or a new npm one that comes along has a critical one
 - it would come from somewhere other than PyPI or npm: a link, a git repo, a file, another index
 - it can't tell what would be installed: a variable in the name, a package with nothing ready-made, which has to be built on your machine
-- a Rust or Go build would fetch packages that aren't on `main` yet, because this can't look those up (you run `cargo fetch` or `go mod download`, then the agent builds)
+- a Rust or Go build would fetch packages that aren't on `main` yet, because this can't look those up (you run `cargo fetch` or `go mod download`, then the agent builds). That includes worker-build, wasm-pack and wrangler, which run cargo themselves
 - an earlier part of the same line may have changed what gets installed, like a script, `git pull` or an edit to the list. The agent can run the install on its own line
 - it installs in an npm workspace, which this can't work out yet
 - it uses an installer this can't look up, like pipx, poetry, pnpm, yarn, brew, winget or apt, or it pipes a download into a shell
@@ -31,7 +31,7 @@ A pass is remembered for 24 hours.
 
 - malware nobody has reported yet, in a package that isn't brand new
 - installs inside a script, a Makefile, a Dockerfile, an `npm run` command or a GitHub workflow
-- browsers and models that a package downloads later
+- browsers and models that a package downloads later, the helpers that worker-build and wasm-pack fetch, and a build command written in `wrangler.toml`
 - tools that make their own environments, like pre-commit, tox and nox, and builds in other languages, like Gradle or .NET
 - an agent that sets out to get around it, or edits these files
 - commands the owner runs

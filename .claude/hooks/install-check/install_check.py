@@ -33,7 +33,7 @@ try:
 except ImportError:  # Python 3.10 and older
     tomllib = None
 
-VERSION = "3"
+VERSION = "4"
 PYPI = "https://pypi.org"
 NPM = "https://registry.npmjs.org"
 NEW_PACKAGE_DAYS = 30  # for a package someone adds by name
@@ -281,9 +281,11 @@ OTHER_INSTALLERS = {
     "mamba": {"install", "create", "update"},
     "micromamba": {"install", "create", "update"},
     "pnpm": {"add", "install", "i", "update", "up", "dlx", "create"},
+    "yarnpkg": {"add", "install", "up", "upgrade", "dlx", "create", "global"},
     "yarn": {"add", "install", "up", "upgrade", "dlx", "create", "global"},
     "bun": {"add", "install", "i", "update", "x", "create"},
     "bunx": None,
+    "corepack": {"use", "up", "install", "prepare", "hydrate"},
     "pnpx": None,
     "easy_install": None,
     "pipenv": {"install", "update", "sync", "upgrade"},
@@ -310,13 +312,23 @@ OTHER_INSTALLERS = {
     "apt": {"install", "upgrade", "full-upgrade"},
     "apt-get": {"install", "upgrade", "dist-upgrade"},
 }
-# Build commands that fetch whatever the project lists: where the list is, and the lock.
+# Builds fetch whatever the project lists. Where the list is, the lock, and the commands
+# that never fetch. Any other command might, and some come from add-ons like cargo-nextest.
 DOWNLOADERS = {
     "cargo": ("Cargo.toml", "Cargo.lock", set(
-        "build b check c test t run r bench doc d clippy fix fetch rustc rustdoc publish package"
-        " tree metadata vendor generate-lockfile nextest watch".split())),
-    "go": ("go.mod", "go.sum", set("build test run mod generate vet list work tool".split())),
+        "fmt clean new init search login logout owner yank version help locate-project pkgid"
+        " read-manifest uninstall info report config".split())),
+    "go": ("go.mod", "go.sum", set("env version fmt help clean bug telemetry".split())),
 }  # fmt: skip
+# Tools that run a cargo build themselves, and with which commands. None means always.
+CARGO_BUILDERS = {
+    "worker-build": None,
+    "wasm-pack": {"build", "test", "pack", "publish"},
+    "wrangler": {"dev", "deploy", "publish", "build", "versions", "check"},
+    "cross": None,
+    "trunk": {"build", "serve", "watch"},
+}
+OFFLINE_CARGO = "CARGO_NET_OFFLINE"
 RUNNERS = {"poetry", "pdm", "pipenv", "conda", "mamba", "micromamba", "rye", "hatch", "pixi"}
 MANAGERS = set(OTHER_INSTALLERS) | {"pip", "pip3", "uv", "uvx", "npm", "npx"}
 # Commands that can stand before an install without changing what it installs.
@@ -328,6 +340,7 @@ HARMLESS = set(
     " diff chmod unset nvm fnm fly az gh git".split()
 )
 # Options that take the next word as their value.
+CARGO_VALUES = set("--config --color -C -Z --cwd -c --env -e".split())
 UV_VALUES = set(
     "--extra --group --only-group --no-group --no-extra --python -p --index --index-url -i"
     " --extra-index-url --default-index --find-links -f --directory --project"
@@ -504,6 +517,7 @@ class Finder:
         self.changed = ""  # an earlier command that may change what's installed
         self.changed_manifest = ""  # one that surely does
         self.downloaded: set[str] = set()
+        self.cargo_offline = False
         self.written: set[str] = set()  # files that earlier commands write
         self.frozen = False  # UV_FROZEN is set
 
@@ -604,14 +618,8 @@ class Finder:
             and any("@" in text for text in [t for t in texts[1:] if not t.startswith("-")][:1])
         ):
             raise Blocked(f"this check can't look up what `go run` fetches. {OWNER}")
-        elif name in DOWNLOADERS and self.downloads(name, texts):
-            self.settled(quick=True)
-            options, _ = options_and_rest(rest, {"--manifest-path", "-C"})
-            place = {name: value for name, value in options}
-            folder = self.path(place.get("-C", "."))
-            if "--manifest-path" in place:
-                folder = Path(folder, place["--manifest-path"]).parent
-            self.installs.append(Install(name, folder))
+        elif name in {*DOWNLOADERS, *CARGO_BUILDERS} and self.builds_with(name, rest):
+            pass
         elif name == "uv":
             self.uv(command, rest, depth)
         elif name == "uvx":
@@ -620,6 +628,14 @@ class Finder:
             self.npm(rest)
         elif name == "npx":
             self.npx(rest)
+        elif name.startswith("cargo-"):  # what `cargo nextest` runs
+            self.one(command, [Word("cargo"), Word(name[6:]), *rest], depth)
+        elif name == "rustup" and texts[:1] == ["run"]:
+            _, inner = options_and_rest(rest[1:], set())
+            self.command(Command(inner[1:], command.piped_from, command.stdin), depth)
+        elif name == "corepack" and re.match(r"(p?npm|p?npx|yarn(pkg)?)(@|$)", " ".join(texts[:1])):
+            tool = re.split(r"@", texts[0])[0]
+            self.command(Command([Word(tool), *rest[1:]], None, command.stdin), depth)
         elif name in OTHER_INSTALLERS:
             self.other(name, rest, depth)
         elif words[0].dynamic and any(
@@ -627,14 +643,54 @@ class Finder:
         ):
             raise Blocked(unreadable(words[0].text))
 
-    @staticmethod
-    def downloads(name: str, texts: list[str]) -> bool:
-        """Whether a build command may fetch the packages a project lists."""
-        plain = [t for t in texts if not t.startswith(("-", "+"))]
-        ready = {"--offline", "--frozen", "--version", "--help", "-h", "-V", "-mod=vendor"}
-        if not plain or ready & set(texts):
+    def builds_with(self, name: str, rest: list[Word]) -> bool:
+        """Note a build that may fetch the packages a project lists. False if it isn't one."""
+        kind = name if name in DOWNLOADERS else "cargo"
+        first = CARGO_VALUES if kind == "cargo" else {"-C"}
+        early, words = options_and_rest(rest, first, stop_at_first=True)
+        texts = [word.text for word in words if not word.text.startswith("+")]  # +nightly
+        if texts and texts[0].startswith("-") or len(texts) < len(words):
+            more, words = options_and_rest(words[1:], first, stop_at_first=True)
+            early, texts = early + more, [word.text for word in words]
+        action, after = (texts[0], texts[1:]) if texts else ("", [])
+        if name in CARGO_BUILDERS:
+            wanted = CARGO_BUILDERS[name]
+            if wanted is not None and action not in wanted:
+                return False
+            after = texts  # worker-build has no action, only a folder
+        elif not action or action in DOWNLOADERS[name][2]:
             return False
-        return plain[0] in DOWNLOADERS[name][2]
+        elif name == "go" and action == "install" and after and not any("@" in t for t in after):
+            pass  # its own code
+        elif action in (OTHER_INSTALLERS[name] or set()):
+            return False
+        # What follows `--`, or the package in `go run`, is for the program that gets built.
+        own = after[: after.index("--")] if "--" in after and name in DOWNLOADERS else after
+        if name == "go" and action == "run":
+            own = own[: next((i for i, t in enumerate(own) if not t.startswith("-")), len(own))]
+        ready = {"--offline", "--frozen", "--version", "--help", "-h", "-V", "-mod=vendor"}
+        if kind == "cargo" and (self.cargo_offline or os.environ.get(OFFLINE_CARGO) == "true"):
+            return True
+        if ready & {*own, *(option for option, _ in early)}:
+            return True
+        options, _ = options_and_rest(
+            [Word(text) for text in own], CARGO_VALUES | {"--manifest-path"}
+        )
+        for option, value in early + options:
+            if option == "--config" and name in {"cargo", "cross"}:
+                key = value.partition("=")[0].strip()
+                if key == value or re.match(r"patch|source|registr", key):
+                    raise Blocked(f"`--config {value}` may add packages. {OWNER}")
+        self.settled(quick=True)
+        places = {option: value for option, value in options + early}
+        folder = self.path(places.get("-C") or places.get("--cwd") or ".")
+        if "--manifest-path" in places:
+            folder = Path(folder, places["--manifest-path"]).parent
+        elif name in CARGO_BUILDERS:
+            inside = [Path(folder, t) for t in after if not re.search(r"^-|[$*?]", t)]
+            folder = next((at for at in inside if (at / "Cargo.toml").is_file()), folder)
+        self.installs.append(Install(kind, folder))
+        return True
 
     def other(self, name: str, rest: list[Word], depth: int) -> None:
         """An installer this check can't look anything up for."""
@@ -663,7 +719,7 @@ class Finder:
                   and texts[i - 2].startswith("-") and "=" not in texts[i - 2]}  # fmt: skip
         if name == "pacman":
             first = {text.lower() for text in texts}
-        if actions is None or first & actions or (name == "yarn" and not plain):
+        if actions is None or first & actions or (name in {"yarn", "yarnpkg"} and not plain):
             raise Blocked(
                 f"this check can't look up what `{name}` installs. Use uv, pip or npm. {OWNER}"
             )
@@ -794,6 +850,8 @@ class Finder:
 
     def setting(self, name: str, value: str) -> None:
         wanted = r"(PIP|UV|npm_config)_(\w*INDEX(_URL)?|\w*REGISTRY|FIND_LINKS)"
+        if name == OFFLINE_CARGO:
+            self.cargo_offline = value.lower() == "true"
         if name == "UV_FROZEN" and value.lower() in {"1", "true", "yes"}:
             self.frozen = True
         picks = r"(PIP|UV)_(RESOLUTION|PRE(RELEASE)?|(CONSTRAINT|OVERRIDE|REQUIREMENT)S?|UPGRADE)"
@@ -1167,6 +1225,9 @@ class Finder:
             return
         if not words:
             return
+        tool = re.sub(r"(?<=.)@.*$", "", words[0].text)
+        if tool in CARGO_BUILDERS:
+            self.builds_with(tool, words[1:])
         # A tool the project already has runs from there and downloads nothing.
         name = words[0].text
         for folder in [self.folder, *self.folder.parents]:
@@ -1967,14 +2028,19 @@ def git(folder: Path, *arguments: str) -> str | None:
 def approved(project: Path, name: str, merged: bool = False) -> str | None:
     """A file as it stands on the main branch, which the owner merged.
 
-    Without a main branch from GitHub, the last commit stands in for it, unless
-    `merged` asks for the real thing.
+    On a branch, that's main as it was when the branch started, unless the file on
+    disk is already the newest one. Without a main branch from GitHub, the last commit
+    stands in for it, unless `merged` asks for the real thing.
     """
     branches = ["origin/HEAD", "origin/main", "origin/master"]
     for branch in branches + ([] if merged else ["main", "master", "HEAD"]):
         text = git(project, "show", f"{branch}:./{name}")
         if text is not None:
-            return text
+            if same_text(project / name, text):
+                return text
+            start = (git(project, "merge-base", "HEAD", branch) or branch).strip()
+            older = git(project, "show", f"{start}:./{name}")
+            return text if older is None else older
     return None
 
 
@@ -2179,14 +2245,17 @@ def new_tools(project: Path) -> bool:
 
 
 def other_changes(folder: Path, *names: str) -> bool:
-    """Whether any of these files, anywhere in the repo, isn't as the main branch has it."""
+    """Whether any of these files, anywhere in the repo, is one the owner never merged."""
     anywhere = [f":(top,glob)**/{name}" for name in names]
-    changed = [
-        git(folder, "diff", "--name-only", branch, "--", *anywhere)
-        for branch in ("origin/HEAD", "origin/main", "origin/master")
-    ]
     new = git(folder, "ls-files", "--others", "--exclude-standard", "--", *anywhere)
-    return bool(next((text for text in changed if text is not None), "") or new)
+    for branch in ("origin/HEAD", "origin/main", "origin/master"):
+        changed = git(folder, "diff", "--name-only", branch, "--", *anywhere)
+        if changed is not None:
+            # On a branch that's only behind main, compare with where it started.
+            start = (git(folder, "merge-base", "HEAD", branch) or branch).strip()
+            since = git(folder, "diff", "--name-only", start, "--", *anywhere) or ""
+            return bool(set(changed.splitlines()) & set(since.splitlines()) or new)
+    return bool(new)
 
 
 def check_downloader(install: Install) -> str:
@@ -2208,7 +2277,10 @@ def check_downloader(install: Install) -> str:
         fetches = bool(re.search(r"^source\s*=", locked, re.M)) or (
             not locked and bool(re.search(r"^\[.*(dependencies|workspace)", lists, re.M))
         )
-        ready = "Ask the owner to run `cargo fetch`, then add --offline."
+        ready = (
+            "Ask the owner to run `cargo fetch`. Then add --offline, or set"
+            f" {OFFLINE_CARGO}=true for a tool that runs cargo itself."
+        )
     else:
         fetches = bool(re.search(r"^\s*require\b", lists, re.M))
         ready = "Ask the owner to run `go mod download`."

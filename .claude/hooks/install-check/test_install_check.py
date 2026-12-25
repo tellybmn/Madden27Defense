@@ -115,6 +115,9 @@ class Reading(unittest.TestCase):
             "ls ~/.npm; cat package.json",
             "python -c 'print(1)'",
             "brew --version; cargo fmt; cargo build --offline; go env",
+            "cargo --color always fmt; cargo --version; go -C sub version",
+            "corepack enable; corepack npm --version; wasm-pack --version; wrangler tail",
+            "CARGO_NET_OFFLINE=true worker-build --release",
             "git commit -m \"$(cat <<'EOF'\nDon't let it go stale (yet\nEOF\n)\"",
             "gh pr create --body \"$(cat <<'EOF'\nit's npm install)\nEOF\n)\"",
             'case "$1" in start) npm run dev;; stop) echo x;; esac',
@@ -124,7 +127,7 @@ class Reading(unittest.TestCase):
             "curl -s https://example.org/x | python3 scripts/parse.py",
             "curl -s https://example.org/x | node parse.js",
             'TOKEN=$(curl -s https://example.org); bash deploy.sh "$(git rev-parse HEAD)"',
-            "conda env list; pnpm exec vitest run; go install ./cmd/foo; pnpm run build",
+            "conda env list; pnpm exec vitest run; pnpm run build",
             "cat <<\\EOF\nyarn\nEOF",
             "python3 - <<'EOF'\ntext = 'pip install x'\nimport subprocess\nEOF",
             "uv run --no-project --offline pytest",
@@ -191,6 +194,13 @@ class Reading(unittest.TestCase):
             "UV_RESOLUTION=lowest uv sync",
             "go run example.org/x@latest",
             "deno run npm:x",
+            "corepack pnpm add x",
+            "corepack pnpm@9.1.0 install",
+            "corepack yarn",
+            "corepack use pnpm@latest",
+            "cargo --color always install x",
+            "cargo --config other.toml build",
+            "cargo --config 'patch.crates-io.x.git=\"https://example.org/x\"' build",
             "wsl -d Ubuntu -- yarn add x",
             "echo x | xargs npm install",
             "echo x | xargs npx",
@@ -342,6 +352,29 @@ class Reading(unittest.TestCase):
             self.assertIn("--frozen", found(command)[0].options)
         self.assertEqual(found("cargo build --manifest-path rs/Cargo.toml")[0].folder.name, "rs")
 
+    def test_builds_that_fetch(self) -> None:
+        for command in (
+            "cargo --config net.retry=3 build",
+            "cargo --color always build",
+            "cargo -C rs build",
+            "cargo run -- --offline",
+            "cargo test -- --help",
+            "cargo llvm-cov",
+            "cargo-nextest run",
+            "rustup run nightly cargo build",
+            "worker-build --release",
+            "wasm-pack build --target web",
+            "wrangler -c wrangler.toml dev",
+            "cross build",
+        ):
+            with self.subTest(command):
+                self.assertEqual([i.kind for i in found(command)], ["cargo"])
+        for command in ("go -C sub build", "go run . --help", "go install ./cmd/foo"):
+            with self.subTest(command):
+                self.assertEqual([i.kind for i in found(command)], ["go"])
+        self.assertEqual(found("go -C sub build")[0].folder.name, "sub")
+        self.assertIn("cargo", [i.kind for i in found("npx wasm-pack@0.13.1 build")])
+
     def test_npm_names(self) -> None:
         for word, meaning in {
             "i": "install", "it": "install", "installTest": "install", "clean-inst": "ci",
@@ -483,6 +516,34 @@ class Files(unittest.TestCase):
         (self.folder / "go.mod").write_text("module x\n\nrequire example.org/y v1.0.0\n")
         with self.assertRaises(ic.Blocked):
             ask("go")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_branch_behind_main(self) -> None:
+        def git(*words: str) -> None:
+            who = ["-c", "user.name=x", "-c", "user.email=x@example.org"]
+            subprocess.run(["git", *who, *words], cwd=self.folder, check=True, capture_output=True)  # noqa: S603, S607
+
+        def ask() -> str:
+            return ic.check(ic.Install("cargo", self.folder))
+
+        text = '[package]\nname = "x"\n[dependencies]\nserde = "1"\n'
+        manifest = self.folder / "Cargo.toml"
+        manifest.write_text(text)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "list")
+        git("checkout", "-qb", "newer")
+        manifest.write_text(text + 'rand = "1"\n')
+        git("commit", "-qam", "newer list")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "-q", "-")
+        self.assertEqual(ask(), "")  # the branch only hasn't caught up
+        self.assertEqual(ic.approved(self.folder, "Cargo.toml"), text)
+        manifest.write_text(text + 'rand = "1"\n')
+        self.assertEqual(ask(), "")  # the newest list, not merged into the branch yet
+        manifest.write_text(text + 'other = "1"\n')
+        with self.assertRaises(ic.Blocked):
+            ask()
 
     def test_npx_uses_what_the_project_has(self) -> None:
         tool = self.folder / "node_modules" / ".bin" / "tsc"
