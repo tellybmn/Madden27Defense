@@ -33,7 +33,7 @@ try:
 except ImportError:  # Python 3.10 and older
     tomllib = None
 
-VERSION = "4"
+VERSION = "5"
 PYPI = "https://pypi.org"
 NPM = "https://registry.npmjs.org"
 NEW_PACKAGE_DAYS = 30  # for a package someone adds by name
@@ -325,7 +325,6 @@ CARGO_BUILDERS = {
     "worker-build": None,
     "wasm-pack": {"build", "test", "pack", "publish"},
     "wrangler": {"dev", "deploy", "publish", "build", "versions", "check"},
-    "cross": None,
     "trunk": {"build", "serve", "watch"},
 }
 OFFLINE_CARGO = "CARGO_NET_OFFLINE"
@@ -543,10 +542,18 @@ class Finder:
 
     def command(self, command: Command, depth: int) -> None:
         self.fed = False
+        before = self.cargo_offline, self.frozen
+        count = len(self.installs)
         words = self.unwrap(list(command.words))
         if words:
             self.one(command, words, depth)
             self.remember(words)
+        for install in self.installs[count:] if self.frozen else []:
+            if install.kind == "uv-project" and "--frozen" not in install.options:
+                install.options.append("--frozen")
+        lasting = command.words and re.match(r"(export|set)$|\$env:", command.words[0].text, re.I)
+        if words or not lasting:  # `NAME=value command` sets it for that one command
+            self.cargo_offline, self.frozen = before
 
     def one(self, command: Command, words: list[Word], depth: int) -> None:
         name, rest = program(words[0].text), words[1:]
@@ -612,12 +619,8 @@ class Finder:
             _, files = options_and_rest(rest, PIP_VALUES)
             files = files or [Word("requirements.txt")]
             self.python_packages([("-r", word.text) for word in files], [])
-        elif (
-            name == "go"
-            and texts[:1] == ["run"]
-            and any("@" in text for text in [t for t in texts[1:] if not t.startswith("-")][:1])
-        ):
-            raise Blocked(f"this check can't look up what `go run` fetches. {OWNER}")
+        elif name == "cross":  # cargo in a container, with the same commands
+            self.one(command, [Word("cargo"), *rest], depth)
         elif name in {*DOWNLOADERS, *CARGO_BUILDERS} and self.builds_with(name, rest):
             pass
         elif name == "uv":
@@ -665,9 +668,17 @@ class Finder:
         elif action in (OTHER_INSTALLERS[name] or set()):
             return False
         # What follows `--`, or the package in `go run`, is for the program that gets built.
-        own = after[: after.index("--")] if "--" in after and name in DOWNLOADERS else after
+        # A tool that runs cargo itself hands cargo what follows its first `--`.
+        own = after[: after.index("--")] if "--" in after else after
+        if name in CARGO_BUILDERS:
+            passed = after[len(own) + 1 :]
+            passed = passed[: passed.index("--")] if "--" in passed else passed
+            own = own + [text for text in passed if text in {"--offline", "--frozen"}]
         if name == "go" and action == "run":
-            own = own[: next((i for i, t in enumerate(own) if not t.startswith("-")), len(own))]
+            end = next((i for i, text in enumerate(own) if not text.startswith("-")), len(own))
+            if "@" in "".join(own[end : end + 1]):
+                raise Blocked(f"this check can't look up what `go run` fetches. {OWNER}")
+            own = own[:end]
         ready = {"--offline", "--frozen", "--version", "--help", "-h", "-V", "-mod=vendor"}
         if kind == "cargo" and (self.cargo_offline or os.environ.get(OFFLINE_CARGO) == "true"):
             return True
@@ -677,7 +688,7 @@ class Finder:
             [Word(text) for text in own], CARGO_VALUES | {"--manifest-path"}
         )
         for option, value in early + options:
-            if option == "--config" and name in {"cargo", "cross"}:
+            if option == "--config" and name == "cargo":
                 key = value.partition("=")[0].strip()
                 if key == value or re.match(r"patch|source|registr", key):
                     raise Blocked(f"`--config {value}` may add packages. {OWNER}")
@@ -686,6 +697,9 @@ class Finder:
         folder = self.path(places.get("-C") or places.get("--cwd") or ".")
         if "--manifest-path" in places:
             folder = Path(folder, places["--manifest-path"]).parent
+        elif name == "wrangler" and (places.get("--config") or places.get("-c")):
+            # It builds in the folder that its settings file is in.
+            folder = Path(folder, places.get("--config") or places["-c"]).parent
         elif name in CARGO_BUILDERS:
             inside = [Path(folder, t) for t in after if not re.search(r"^-|[$*?]", t)]
             folder = next((at for at in inside if (at / "Cargo.toml").is_file()), folder)
@@ -800,10 +814,10 @@ class Finder:
     whole = ""
 
     def nested(self, text: str, depth: int, powershell: bool = False) -> None:
-        kept = self.powershell, self.folder
+        kept = self.powershell, self.folder, self.cargo_offline, self.frozen
         self.powershell = powershell or self.powershell
         self.read(text, depth + 1)
-        self.powershell, self.folder = kept
+        self.powershell, self.folder, self.cargo_offline, self.frozen = kept
 
     def unwrap(self, words: list[Word]) -> list[Word]:
         """Drop `sudo`, `env`, `time`, `VAR=value` and friends from the front."""
@@ -2303,8 +2317,9 @@ def review(command: str, folder: Path, powershell: bool = False) -> str:
     finder.whole = command
     finder.read(command)
     if finder.installs:
+        finder.frozen = False  # what the command itself set is noted on each install
         for name, value in os.environ.items():
-            if re.search(r"INDEX|REGISTRY|FIND_LINKS|FROZEN", name, re.I):
+            if name == "UV_FROZEN" or re.search(r"INDEX|REGISTRY|FIND_LINKS", name, re.I):
                 finder.setting(name, value)
         if finder.frozen:
             for install in finder.installs:

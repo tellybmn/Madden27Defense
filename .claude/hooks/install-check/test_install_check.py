@@ -118,6 +118,9 @@ class Reading(unittest.TestCase):
             "cargo --color always fmt; cargo --version; go -C sub version",
             "corepack enable; corepack npm --version; wasm-pack --version; wrangler tail",
             "CARGO_NET_OFFLINE=true worker-build --release",
+            "export CARGO_NET_OFFLINE=true; cargo build; cargo test",
+            "wasm-pack build -- --offline",
+            "cross fmt; cross --version",
             "git commit -m \"$(cat <<'EOF'\nDon't let it go stale (yet\nEOF\n)\"",
             "gh pr create --body \"$(cat <<'EOF'\nit's npm install)\nEOF\n)\"",
             'case "$1" in start) npm run dev;; stop) echo x;; esac',
@@ -193,6 +196,8 @@ class Reading(unittest.TestCase):
             "PIP_CONSTRAINT=c.txt pip install x",
             "UV_RESOLUTION=lowest uv sync",
             "go run example.org/x@latest",
+            "go -C tools run example.org/x@latest",
+            "cross install x",
             "deno run npm:x",
             "corepack pnpm add x",
             "corepack pnpm@9.1.0 install",
@@ -366,6 +371,10 @@ class Reading(unittest.TestCase):
             "wasm-pack build --target web",
             "wrangler -c wrangler.toml dev",
             "cross build",
+            "cross test -- --help",
+            "CARGO_NET_OFFLINE=true cargo build; cargo build",
+            "CARGO_NET_OFFLINE=true; cargo build",
+            "bash -c 'export CARGO_NET_OFFLINE=true'; cargo build",
         ):
             with self.subTest(command):
                 self.assertEqual([i.kind for i in found(command)], ["cargo"])
@@ -373,6 +382,19 @@ class Reading(unittest.TestCase):
             with self.subTest(command):
                 self.assertEqual([i.kind for i in found(command)], ["go"])
         self.assertEqual(found("go -C sub build")[0].folder.name, "sub")
+        for command in (
+            "wrangler deploy --config sub/wrangler.toml",
+            "npx wrangler -c sub/wrangler.toml dev",
+            "wrangler deploy --config=sub/wrangler.toml",
+        ):
+            with self.subTest(command):
+                self.assertEqual(found(command)[0].folder.name, "sub")
+
+    def test_a_setting_lasts_one_command(self) -> None:
+        first, second = found("UV_FROZEN=1 uv sync; uv sync")
+        self.assertEqual((first.options, second.options), (["--frozen"], []))
+        lasting = found("export UV_FROZEN=1; uv sync; uv run pytest")
+        self.assertEqual([i.options for i in lasting], [["--frozen"], ["--frozen"]])
         self.assertIn("cargo", [i.kind for i in found("npx wasm-pack@0.13.1 build")])
 
     def test_npm_names(self) -> None:
