@@ -1,0 +1,16 @@
+{
+  "install-check": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-project python .claude/hooks/install-check/install_check.py --antigravity",
+            "timeout": 240
+          }
+        ]
+      }
+    ]
+  }
+}

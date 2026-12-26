@@ -23,6 +23,21 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/install-check/install-check.sh\"",
+            "timeout": 240,
+            "onFailure": "block",
+            "statusMessage": "Checking packages"
+          }
+        ]
+      }
     ]
   }
 }
