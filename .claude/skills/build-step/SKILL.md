@@ -69,10 +69,10 @@ Antigravity has reported success on a run where its commands had been refused. S
    sh .claude/skills/build-step/test-without-change.sh <each new or changed test file and test helper> -- <the repo's test command, for just those tests>
    ```
 
-   It runs them in two throwaway copies, one with what's staged and one without the change, and touches nothing here. The first run should pass and the second should fail.
-   - **They fail without the change** (it ends with 0): read its second list too. Every new test has to have failed there. Rewrite one that passed, unless it guards something that already worked; then say so in the pull request. If they all stopped on a missing file or import, the run can't tell them apart, so read what each one asserts.
+   It runs them in two throwaway copies, one with what's staged and one without the change, and touches nothing here. The first run should pass and the second should fail. It can take 4 minutes, so give the command 5.
+   - **They fail without the change** (it ends with 0): read its second list too. Every new test has to have failed there. Rewrite one that passed, unless it guards something that already worked; then say so in the pull request.
    - **They still pass** (1): the tests don't prove the change. Treat that as something wrong in the next point.
-   - **It can't tell** (2): it says why. Fix that, or say in the pull request that it wasn't proven.
+   - **It can't tell** (2): it says why. Fix that, or say in the pull request that it wasn't proven. Most often the tests import a file or a name that's new in this step. Then write a stand-in for that file outside the repo, with the same names doing nothing or giving a wrong answer, and put `--stub <the file> <the stand-in>` in front of the test files.
    - **If it was cut off,** a `.without-change.*` folder can stay behind. Git ignores it, and it's safe to delete.
    - **Skip it** only when there's no behaviour to test: docs, comments, or a tidy-up that the old tests already cover. Say so in the pull request. New behaviour with no test isn't a reason to skip: go back and add one. If the repo has no automatic tests, do what the facts say instead. If the tests sit in the same file as the code, as Rust's often do, it can't split them, so say that.
 5. If something's wrong, start a new builder with `delegate_task`: the same rules, the plan, what's already in place, and the exact error or line to fix. A new one each round keeps its session small. Then check again from the top. Fix small things yourself. After two rounds, stop sending it back: finish it yourself if it's close, or report what's wrong.

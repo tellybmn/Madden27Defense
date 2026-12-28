@@ -2,7 +2,7 @@
 # Do the new tests prove anything? This runs them twice, in two throwaway copies of
 # the repo: one with the change, one without it. They should pass, then fail.
 #
-#   sh test-without-change.sh [--from COMMIT] TEST_FILE... -- COMMAND...
+#   sh test-without-change.sh [--from COMMIT] [--stub FILE STAND_IN]... TEST_FILE... -- COMMAND...
 #
 # Your own files, what's staged and your branch are only read, never changed. The copies hold
 # what's staged, so stage the step first. Name every test file and test helper it
@@ -11,15 +11,20 @@
 # in the first. The copies sit in a folder here that git ignores, so tools still find
 # packages like node_modules, and they're deleted at the end.
 #
+# If the change adds a file or a name that the tests import, they stop at the import, and
+# that says nothing about what they check. --stub puts STAND_IN in FILE's place in the second
+# copy: the same names, but doing nothing or giving a wrong answer.
+#
 # "Without the change" is the last commit. If nothing but tests is staged, it's where
 # the branch left main. --from names another commit.
 #
+# All the runs together get 4 minutes, where the `timeout` command exists.
 # Ends with 0: they fail without the change. 1: they still pass without it.
 # 2: it can't tell, and says why.
 
 say() { printf '%s\n' "$*"; }
 stop() { say "Can't tell: $*"; exit 2; }
-usage() { stop "use it like this: sh $0 TEST_FILE... -- COMMAND..."; }
+usage() { stop "use it like this: sh $0 [--stub FILE STAND_IN]... TEST_FILE... -- COMMAND..."; }
 
 root=$(git rev-parse --show-toplevel) || exit 2
 inside=$(git rev-parse --show-prefix)
@@ -39,10 +44,22 @@ echo '*' >"$work/.gitignore"
 
 # ---- which files are tests
 from=
-if [ "$1" = --from ]; then
-  from=$(g merge-base HEAD "$2" 2>/dev/null) || stop "$2 isn't a commit this branch came from."
-  shift 2
-fi
+: >"$work/stubs"
+while :; do
+  case $1 in
+    --from)
+      from=$(g merge-base HEAD "$2" 2>/dev/null) || stop "$2 isn't a commit this branch came from."
+      shift 2 ;;
+    --stub)
+      [ $# -gt 3 ] || usage
+      (cd "./$inside" && g ls-files --full-name --error-unmatch -- "$2") >>"$work/stubs" 2>/dev/null ||
+        stop "$2 isn't staged, so there's nothing to put a stand-in for."
+      (cd "./$inside" && cat -- "$3") >"$work/stub.$(grep -c '' "$work/stubs")" 2>/dev/null ||
+        stop "the stand-in $3 can't be read."
+      shift 3 ;;
+    *) break ;;
+  esac
+done
 : >"$work/tests"
 while [ $# -gt 0 ] && [ "$1" != -- ]; do
   (cd "./$inside" && g ls-files --full-name --error-unmatch -- "$1") >>"$work/tests" 2>/dev/null ||
@@ -69,7 +86,7 @@ split() {
   kept=
   while IFS='	' read -r state path; do
     if grep -Fxq -- "$path" "$work/tests"; then say "$path" >>"$work/keep"
-    elif [ "$state" = D ] && grep -Eq "(^|/)$(say "${path##*/}" | sed 's/[][\.*^$+?(){}|]/\\&/g')\$" "$work/tests"; then
+    elif [ "$state" = D ] && say "$path" | grep -Eiq "$tests" && grep -Eq "(^|/)$(say "${path##*/}" | sed 's/[][\.*^$+?(){}|]/\\&/g')\$" "$work/tests"; then
       say "$path" >>"$work/gone"  # a test that was moved
     elif [ "$state" != D ] && say "$path" | grep -Eq "$lists"; then
       say "$path" >>"$work/keep"
@@ -105,6 +122,12 @@ g checkout-index -a -q --prefix="${work##*/}/with/" || stop "the first copy coul
   g checkout-index -a -q --prefix="${work##*/}/without/"
 ) || stop "the second copy couldn't be made."
 rm -f "$work/index"
+number=0
+while IFS= read -r path; do
+  number=$((number + 1))
+  grep -Fxq -- "$path" "$work/out" || stop "$path isn't part of what the change adds or alters, so it needs no stand-in."
+  mkdir -p "$(dirname "$work/without/$path")" && cp "$work/stub.$number" "$work/without/$path" || exit 2
+done <"$work/stubs"
 
 # Tools look for these in the folders above too, so without one they'd run in the real repo.
 for copy in with without; do
@@ -121,9 +144,14 @@ done
 
 # ---- the two runs
 limit=${TEST_WITHOUT_CHANGE_SECONDS:-240}
+began=$(date +%s)
 clock=
-timeout --version >/dev/null 2>&1 && clock="timeout -k 10 $limit"
 run() {
+  if timeout --version >/dev/null 2>&1; then
+    left=$((limit + began - $(date +%s)))
+    [ "$left" -gt 0 ] || left=1
+    clock="timeout -k 10 $left"
+  fi
   (
     copy=$work/$1
     cd "$copy/$inside" || exit 126
@@ -145,7 +173,7 @@ told() {
   tail -n 80 "$work/said"
   say
   case $code in
-    124 | 137) stop "that took longer than $limit seconds. Run fewer tests, or set TEST_WITHOUT_CHANGE_SECONDS." ;;
+    124 | 137) stop "that took longer than $limit seconds in all. Run fewer tests, or set TEST_WITHOUT_CHANGE_SECONDS." ;;
     126 | 127) stop "the command couldn't be started (exit $code). Folders that git ignores aren't in the copies,
 so instead of .venv/bin/... or node_modules/.bin/... use uv run, npx or a full path." ;;
   esac
@@ -163,6 +191,7 @@ If they pass in your own folder, they need something that isn't staged, like a f
 
 say "==== Without the change, as of $(g log -1 --format='%h (%s)' "$from"). Left out: $(tr '\n' ' ' <"$work/out")"
 [ -z "$kept" ] || say "Kept as they are now, so both runs use the same:$kept"
+[ ! -s "$work/stubs" ] || say "With a stand-in for: $(tr '\n' ' ' <"$work/stubs")"
 run without "$@"
 told
 case "$code $*" in
@@ -173,6 +202,14 @@ case "$code $*" in
     exit 1 ;;
   [45]\ *pytest*) stop "pytest stopped before it ran a test (exit $code)." ;;
 esac
+missing='ModuleNotFoundError|ImportError|cannot import name|ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export|cannot load such file|could not compile|\[(build|setup) failed\]|error TS[0-9]'
+case "$code $*" in 2\ *pytest*) early=y ;; *) early= ;; esac
+if [ -n "$early" ] || grep -Eq "$missing" "$work/said"; then
+  stop "a test in the second run stopped at a file or a name that only the change adds, before it
+checked anything. A test that checks nothing would do the same. Make a stand-in outside the repo:
+the file as it was before, or empty if it's new, plus the missing names, each doing nothing or giving
+a wrong answer. Then run this again with --stub FILE STAND_IN in front of the test files."
+fi
 failed=$code
 run with "$@"
 [ $code -eq 0 ] || stop "they failed without the change, but then with it too, so something else is going on."
