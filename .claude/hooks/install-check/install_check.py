@@ -33,7 +33,7 @@ try:
 except ImportError:  # Python 3.10 and older
     tomllib = None
 
-VERSION = "5"
+VERSION = "6"
 PYPI = "https://pypi.org"
 NPM = "https://registry.npmjs.org"
 NEW_PACKAGE_DAYS = 30  # for a package someone adds by name
@@ -560,7 +560,12 @@ class Finder:
         texts = [word.text for word in rest]
         self.unread_download(command, name, rest)
 
-        if name in {"cd", "pushd", "set-location", "push-location", "sl", "chdir"}:
+        # The build-step skill's check on new tests runs the command after its `--`.
+        split = texts.index("--") if "--" in texts else 0
+        scripts = [words[0].text, *(texts[:split] if name in SHELLS else [])]
+        if split and any(re.search(r"(^|[/\\])test-without-change\.sh$", s) for s in scripts):
+            self.command(Command(rest[split + 1 :]), depth)
+        elif name in {"cd", "pushd", "set-location", "push-location", "sl", "chdir"}:
             plain = [word for word in rest if not re.match(r"^(-[A-Za-z]+|/d)$", word.text)]
             if texts == ["-"]:
                 self.folder, self.previous = self.previous, self.folder

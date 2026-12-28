@@ -72,6 +72,10 @@ class Reading(unittest.TestCase):
             "bash <<'EOF'\npip install flask\nEOF": ["flask"],
             "echo pip install flask | sh": ["flask"],
             "timeout 60 pip install flask": ["flask"],
+            "sh .claude/skills/build-step/test-without-change.sh tests/test_a.py --"
+            " uv run --with flask pytest tests/test_a.py": ["flask"],
+            "bash -eu tools/test-without-change.sh a.test.js -- npx --yes cowsay": ["cowsay"],
+            "tools/test-without-change.sh --stub a.py /tmp/a.py b -- pip install flask": ["flask"],
             "pip install \\\n  flask \\\n  rich": ["flask", "rich"],
             "pip install flask # rich": ["flask"],
             "eval 'pip install flask'": ["flask"],
