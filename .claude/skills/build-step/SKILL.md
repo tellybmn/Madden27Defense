@@ -63,10 +63,22 @@ Antigravity has reported success on a run where its commands had been refused. S
 1. Run `git status` and read the whole diff, new files included. No changes means the build failed, whatever the summary says.
 2. Compare it with the plan: every item done, nothing extra, tests that would fail without the change, no old test weakened, no keys or private data.
 3. Run every check in the facts yourself, and compare with what already failed in step 1.
-4. If something's wrong, start a new builder with `delegate_task`: the same rules, the plan, what's already in place, and the exact error or line to fix. A new one each round keeps its session small. Then check again from the top. Fix small things yourself. After two rounds, stop sending it back: finish it yourself if it's close, or report what's wrong.
-5. **Get a second reader.** Once the checks pass, start a reviewer with `delegate_task`: the `claudeAgent` provider on Opus, `role` `review`, `isolation` `shared`, `mode` `async`. Give it the step, the plan, the worktree and how to see the change, plus any review `AGENTS.md` asks for. Don't tell it what you think or what you already found. Stage the step's files by name first and note `git rev-parse HEAD` and `git write-tree`. Tell the reviewer to change nothing, to look for cases the plan itself missed, and to give the exact input or line for each finding. Change nothing while it reads.
+4. **Prove the new tests.** A test that passes with or without the change proves nothing, and reading it doesn't always show that. Once the checks pass, stage the step's files by name. Then run the tests this step added or changed, and only those:
+
+   ```bash
+   sh .claude/skills/build-step/test-without-change.sh <each new or changed test file and test helper> -- <the repo's test command, for just those tests>
+   ```
+
+   It runs them in two throwaway copies, one with what's staged and one without the change, and touches nothing here. The first run should pass and the second should fail.
+   - **They fail without the change** (it ends with 0): read its second list too. Every new test has to have failed there. Rewrite one that passed, unless it guards something that already worked; then say so in the pull request. If they all stopped on a missing file or import, the run can't tell them apart, so read what each one asserts.
+   - **They still pass** (1): the tests don't prove the change. Treat that as something wrong in the next point.
+   - **It can't tell** (2): it says why. Fix that, or say in the pull request that it wasn't proven.
+   - **If it was cut off,** a `.without-change.*` folder can stay behind. Git ignores it, and it's safe to delete.
+   - **Skip it** only when there's no behaviour to test: docs, comments, or a tidy-up that the old tests already cover. Say so in the pull request. New behaviour with no test isn't a reason to skip: go back and add one. If the repo has no automatic tests, do what the facts say instead. If the tests sit in the same file as the code, as Rust's often do, it can't split them, so say that.
+5. If something's wrong, start a new builder with `delegate_task`: the same rules, the plan, what's already in place, and the exact error or line to fix. A new one each round keeps its session small. Then check again from the top. Fix small things yourself. After two rounds, stop sending it back: finish it yourself if it's close, or report what's wrong.
+6. **Get a second reader.** Once the checks pass and the new tests are proven, start a reviewer with `delegate_task`: the `claudeAgent` provider on Opus, `role` `review`, `isolation` `shared`, `mode` `async`. Give it the step, the plan, the worktree and how to see the change, plus any review `AGENTS.md` asks for. Don't tell it what you think or what you already found. Stage the step's files by name first and note `git rev-parse HEAD` and `git write-tree`. Tell the reviewer to change nothing, to look for cases the plan itself missed, and to give the exact input or line for each finding. Change nothing while it reads.
    - When it's done, check that it kept to that: both values are the same, and `git status --short` shows no change that isn't staged. If anything moved, look at what, put it back, and say so in the pull request.
-   - Its findings are claims too: reproduce each one, then fix it or say in the pull request why not. After a fix, run the checks again.
+   - Its findings are claims too: reproduce each one, then fix it or say in the pull request why not. After a fix, stage those files again, run the checks again, and prove any test you added or changed.
    - If it can't be started, do the review yourself and say in the pull request that nobody separate read it.
 
 ## 5. Open a draft pull request
@@ -90,6 +102,7 @@ Commit only the files that belong to the step, by name. Push the branch and open
 
 - what changed and why, and one thing the owner can do to see it work
 - the checks you ran and their real results, including what already failed before
+- whether the new tests failed without the change, or why that wasn't run
 - what the second reader found, and what you did about it
 - what you couldn't check
 - anything the owner has to decide

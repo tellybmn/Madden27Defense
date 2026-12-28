@@ -1,2 +1,2 @@
-# Windows would check it out with line endings that sh cannot run.
-context-check.sh text eol=lf
+# Windows would check them out with line endings that sh cannot run.
+*.sh text eol=lf
